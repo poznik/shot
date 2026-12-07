@@ -48,8 +48,6 @@ pub struct App {
     pub previews: Previews,
     /// Editor windows that may be open.
     editors: Vec<EditorUi>,
-    /// `Выход` waits for editors that ask whether to save their edits.
-    quitting: bool,
     settings: Settings,
     settings_path: PathBuf,
     /// The file's text as Shot last read or wrote it: a change notification with the same text
@@ -116,7 +114,6 @@ impl App {
             tray,
             previews,
             editors: Vec::new(),
-            quitting: false,
             settings,
             settings_path,
             settings_text,
@@ -291,8 +288,8 @@ impl App {
         }
     }
 
-    /// Quits once the editors are closed: an editor with edits asks first, and its `Отмена`
-    /// keeps Shot running.
+    /// Closes the editors, which save their edits, and quits. An editor whose save failed stays
+    /// open with its edits, and so does Shot.
     fn quit(&mut self) {
         self.editors.retain(EditorUi::is_open);
         for editor in &self.editors {
@@ -302,8 +299,10 @@ impl App {
         if self.editors.is_empty() {
             return sys::quit();
         }
-        log!("quit: {} editor(s) ask to save", self.editors.len());
-        self.quitting = true;
+        log!(
+            "quit: cancelled, {} editor(s) could not save",
+            self.editors.len()
+        );
     }
 
     /// Opens the settings window, or brings it to the front.
@@ -394,16 +393,6 @@ impl App {
     /// Carries out what the settings window, the welcome and the Screen Recording window asked for,
     /// and lets go of closed ones.
     pub fn serve_windows(&mut self) {
-        if self.quitting {
-            self.editors.retain(EditorUi::is_open);
-            if self.editors.is_empty() {
-                sys::quit();
-            } else if !self.editors.iter().any(EditorUi::asking) {
-                // `Отмена`, or a save that failed: the edits stay, and so does Shot.
-                log!("quit: cancelled in the editor");
-                self.quitting = false;
-            }
-        }
         if let Some(ui) = &self.permission_ui {
             if ui.take_open_settings() {
                 sys::ask_screen_permission();

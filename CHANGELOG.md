@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.2.0
+
+- Editor: every action closes the window once it is done: copy, save, close, and a drag of the
+  file into a folder, onto the desktop or into a chat. If copying or saving fails, the window stays
+  open with the edits and says why.
+- Editor: closing never asks about unsaved edits any more. `Esc`, the close buttons and Quit in
+  the tray save them as `Ctrl+S` does.
+- macOS: the editor tooltips write shortcuts with the ⌘ ⇧ signs.
+
 ## 2.1.1
 
 - macOS: the editor window shows its toolbar, the Drag button and the zoom; in 2.1.0 it showed

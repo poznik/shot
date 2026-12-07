@@ -459,38 +459,28 @@ fn toolbar_picks_tools_colors_and_widths() {
 }
 
 #[test]
-fn closing_asks_only_with_unsaved_edits() {
+fn closing_with_edits_saves_them() {
     let mut e = editor();
     key(&mut e, Key::Escape, false, false);
     assert_eq!(e.take_requests(), [Request::Close]);
 
+    // Esc, the close button and the window's own close all save, with no question.
+    let save = [Request::SaveAndClose {
+        file: true,
+        copy: true,
+    }];
     let mut e = editor();
     drag(&mut e, at(10.0, 10.0), at(100.0, 100.0));
     key(&mut e, Key::Escape, false, false);
-    assert!(e.take_requests().is_empty());
-    assert!(e.dialog.is_some());
-    // The dialog holds the keys and the mouse.
-    char(&mut e, 'r');
-    assert_eq!(e.tool(), Tool::Arrow);
-    key(&mut e, Key::Escape, false, false);
-    assert!(e.dialog.is_none());
-    assert_eq!(e.objects().len(), 1);
+    assert_eq!(e.take_requests(), save);
+
+    let b = button(&e, Button::Close);
+    click(&mut e, b);
+    assert_eq!(e.take_requests(), save);
 
     let t = now(&e);
     e.handle(Input::Close, t);
-    let discard = e.dialog.as_ref().unwrap().layout.buttons[0].1;
-    click(&mut e, ((discard.x + 4) as f32, (discard.y + 4) as f32));
-    assert_eq!(e.take_requests(), [Request::Close]);
-
-    e.handle(Input::Close, t);
-    key(&mut e, Key::Enter, false, false);
-    assert_eq!(
-        e.take_requests(),
-        [Request::SaveAndClose {
-            file: true,
-            copy: true
-        }]
-    );
+    assert_eq!(e.take_requests(), save);
 }
 
 #[test]
@@ -519,34 +509,51 @@ fn enter_finishes_by_the_destination() {
 }
 
 #[test]
-fn saving_marks_the_edits_saved() {
+fn copying_and_saving_close_the_editor() {
+    // What copying and saving write: (file, copy).
+    for (has_file, edit, copying, saving) in [
+        // The edits go into the capture's file either way.
+        (true, true, (true, true), (true, true)),
+        // Nothing new to write: the file already holds it.
+        (true, false, (false, true), (false, true)),
+        // A capture only on the clipboard gets a file from saving, not from copying.
+        (false, true, (false, true), (true, true)),
+        (false, false, (false, true), (true, true)),
+    ] {
+        let opened = || {
+            let mut e = open(Destination::Clipboard, has_file);
+            if edit {
+                drag(&mut e, at(10.0, 10.0), at(100.0, 100.0));
+            }
+            e
+        };
+        for (c, b, want) in [('c', Button::Copy, copying), ('s', Button::Save, saving)] {
+            let want = [Request::SaveAndClose {
+                file: want.0,
+                copy: want.1,
+            }];
+            let mut e = opened();
+            ctrl(&mut e, c);
+            assert_eq!(e.take_requests(), want, "{c} {has_file} {edit}");
+            let mut e = opened();
+            let at = button(&e, b);
+            click(&mut e, at);
+            assert_eq!(e.take_requests(), want, "{b:?} {has_file} {edit}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_save_keeps_the_edits() {
     let mut e = editor();
     drag(&mut e, at(10.0, 10.0), at(100.0, 100.0));
     ctrl(&mut e, 's');
-    assert_eq!(e.take_requests(), [Request::Save]);
-    // An edit while the file is written stays unsaved.
-    drag(&mut e, at(150.0, 150.0), at(200.0, 200.0));
-    e.saved(None, now(&e));
-    assert!(e.dirty());
-    ctrl(&mut e, 's');
-    e.saved(Some("Shot 2.png".into()), now(&e));
-    assert!(!e.dirty());
-    assert_eq!(e.title(), "Shot 2.png");
-    assert_eq!(e.notice.as_ref().map(|n| n.notice), Some(Notice::Saved));
-
-    ctrl(&mut e, 'z');
-    ctrl(&mut e, 's');
+    assert_eq!(e.take_requests().len(), 1);
     e.failed("нет доступа к папке", now(&e));
     assert!(e.dirty());
     assert_eq!(
         e.notice.as_ref().map(|n| n.notice),
         Some(Notice::Failed("нет доступа к папке"))
-    );
-
-    ctrl(&mut e, 'c');
-    assert_eq!(
-        e.take_requests(),
-        [Request::Save, Request::Save, Request::Copy]
     );
     let result = e.result();
     assert_eq!((result.width(), result.height()), (400, 300));
@@ -607,20 +614,11 @@ fn every_edit_undoes_and_redoes() {
         assert_eq!(e.objects(), want.as_slice());
     }
 
-    // Saved after the rect was resized: undoing back to it is clean again.
+    // A new edit drops what could be redone.
     for _ in 0..4 {
         ctrl(&mut e, 'z');
     }
     assert_eq!(e.objects(), states[4].as_slice());
-    ctrl(&mut e, 's');
-    e.saved(None, now(&e));
-    assert!(!e.dirty());
-    ctrl(&mut e, 'y');
-    assert!(e.dirty());
-    ctrl(&mut e, 'z');
-    assert!(!e.dirty());
-
-    // A new edit drops what could be redone.
     char(&mut e, 'o');
     drag(&mut e, at(300.0, 200.0), at(350.0, 250.0));
     let drawn = e.objects().to_vec();
@@ -716,7 +714,7 @@ fn a_tooltip_waits_and_a_press_hides_it() {
 fn a_notice_fades_in_and_out() {
     let mut e = editor();
     let t0 = now(&e);
-    e.copied(t0);
+    e.show(Notice::DragHint, t0);
     assert_eq!(e.notice_alpha, 0);
     assert_eq!(e.next_deadline(), Some(t0 + FRAME));
     e.tick(t0 + FADE);
@@ -772,7 +770,9 @@ fn the_drag_out_button_drags_the_file() {
     assert_eq!(e.take_requests(), [Request::DragFile]);
     assert!(e.objects().is_empty());
     // The platform ran the drag; the button comes back as the pointer finds it.
-    e.handle(Input::DragEnded, t);
+    // Dropped off: the window stays.
+    e.handle(Input::DragEnded { dropped: false }, t);
+    assert!(e.take_requests().is_empty());
     e.handle(Input::Move { x, y, shift: false }, t);
     assert_eq!(e.cursor(), Cursor::Grab);
     assert!(e.notice.is_none());
@@ -786,6 +786,37 @@ fn the_drag_out_button_drags_the_file() {
     e.handle(Input::Down { x, y, shift: false }, t);
     e.handle(Input::Blur, t);
     assert!(e.take_requests().is_empty() && e.notice.is_none());
+
+    // A drop closes the window, saving the edits as any close does.
+    for (edit, want) in [
+        (false, Request::Close),
+        (
+            true,
+            Request::SaveAndClose {
+                file: true,
+                copy: true,
+            },
+        ),
+    ] {
+        let mut e = editor();
+        if edit {
+            drag(&mut e, at(10.0, 10.0), at(100.0, 100.0));
+        }
+        e.handle(Input::Down { x, y, shift: false }, t);
+        e.handle(
+            Input::Move {
+                x: x + 40.0,
+                y: y - 30.0,
+                shift: false,
+            },
+            t,
+        );
+        assert_eq!(e.take_requests(), [Request::DragFile]);
+        // A drop on the desktop takes the focus before the drag reports it.
+        e.handle(Input::Blur, t);
+        e.handle(Input::DragEnded { dropped: true }, t);
+        assert_eq!(e.take_requests(), [want]);
+    }
 }
 
 /// Draws the whole window.
@@ -866,7 +897,7 @@ fn redrawing_the_damage_matches_a_full_redraw() {
                 e.now,
             )
         }),
-        Box::new(|e| e.copied(e.now)),
+        Box::new(|e| e.show(Notice::DragHint, e.now)),
         Box::new(|e| e.tick(e.now + FADE / 2)),
         Box::new(|e| key(e, Key::Escape, false, false)),
         Box::new(|e| key(e, Key::Escape, false, false)),

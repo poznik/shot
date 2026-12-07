@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 
 use self::backdrop::Backdrop;
-use self::chrome::{Button, Dialog, DialogButton, Sprite, Toolbar, ToolbarState};
+use self::chrome::{Button, Sprite, Toolbar, ToolbarState};
 use self::history::History;
 use self::objects::{Axis, Counting, Handle, Object, Pt, Shape, Width, constrain, next_counter};
 use self::view::View;
@@ -128,8 +128,10 @@ pub enum Input {
     Close,
     /// The window lost the keyboard focus or the mouse capture.
     Blur,
-    /// The drag that [`Request::DragFile`] started is over, dropped or not.
-    DragEnded,
+    /// The drag that [`Request::DragFile`] started is over; `dropped` when a target took the file.
+    DragEnded {
+        dropped: bool,
+    },
 }
 
 /// Keys by their place on a US keyboard, whatever the layout: letters lowercase.
@@ -148,17 +150,17 @@ pub enum Key {
     Shift,
 }
 
+/// Why copying failed, for [`Editor::failed`].
+pub const NO_CLIPBOARD: &str = "буфер обмена недоступен";
+
 /// What the platform has to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
-    /// Put [`Editor::result`] on the clipboard, then call [`Editor::copied`].
-    Copy,
-    /// Save the result over the file (into a new one when there is none) and copy it, then call
-    /// [`Editor::saved`] or [`Editor::failed`].
-    Save,
-    /// Write the file if `file`, copy if `copy`, and close the window.
+    /// Put [`Editor::result`] on the clipboard if `copy`, write it over the file (into a new one
+    /// when there is none) if `file`, and close the window; call [`Editor::failed`] instead of
+    /// closing when either fails.
     SaveAndClose { file: bool, copy: bool },
-    /// Close the window, dropping the edits.
+    /// Close the window; sent only when there are no edits.
     Close,
     /// Drag the result out of the window as a file, as from a file manager, while the mouse button
     /// is still down; send [`Input::DragEnded`] when the drag is over. A drag that does not start
@@ -178,9 +180,7 @@ pub enum Cursor {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Notice {
-    Copied,
-    Saved,
-    /// Not saved, and why: `нет доступа к папке`.
+    /// Not copied or not saved, and why: `нет доступа к папке`.
     Failed(&'static str),
     /// The drag-out button was clicked, not dragged.
     DragHint,
@@ -222,7 +222,6 @@ enum Drag {
     },
     Button(Button),
     ZoomLabel,
-    Dialog(DialogButton),
     /// The drag-out button, pressed at `from`; `started` once it asked for the file's drag.
     Out {
         from: (f32, f32),
@@ -233,7 +232,6 @@ enum Drag {
 /// What lies under the cursor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Target {
-    Dialog(Option<DialogButton>),
     /// The toolbar: a control or its background.
     Toolbar(Option<Button>),
     ZoomLabel,
@@ -300,11 +298,6 @@ struct NoticeState {
     until: Instant,
 }
 
-struct DialogState {
-    layout: Dialog,
-    hover: Option<DialogButton>,
-}
-
 /// A part of the window and what it shows: when either changes, the part is redrawn.
 #[derive(Clone, Copy, PartialEq)]
 struct Visual {
@@ -333,9 +326,6 @@ pub struct Editor {
     color: usize,
     width: Width,
     history: History<Snapshot>,
-    saved: Vec<Object>,
-    /// The objects of a save under way.
-    saving: Option<Vec<Object>>,
 
     drag: Drag,
     pointer: Option<(f32, f32)>,
@@ -347,7 +337,6 @@ pub struct Editor {
     /// The control under the cursor, since when, and whether a press hid its tooltip.
     tip: Option<(Button, Instant, bool)>,
     notice: Option<NoticeState>,
-    dialog: Option<DialogState>,
     requests: Vec<Request>,
 
     now: Instant,
@@ -359,7 +348,6 @@ pub struct Editor {
     drag_sprite: Option<Placed>,
     notice_sprite: Option<Placed>,
     notice_alpha: u8,
-    dialog_sprite: Option<Placed>,
     visuals: Vec<Visual>,
     damage: Vec<Rect>,
 }
@@ -386,8 +374,6 @@ impl Editor {
             color: 0,
             width: Width::M,
             history: History::default(),
-            saved: Vec::new(),
-            saving: None,
             drag: Drag::None,
             pointer: None,
             shift: false,
@@ -397,7 +383,6 @@ impl Editor {
             drag_hover: false,
             tip: None,
             notice: None,
-            dialog: None,
             requests: Vec::new(),
             now,
             backdrop: None,
@@ -408,7 +393,6 @@ impl Editor {
             drag_sprite: None,
             notice_sprite: None,
             notice_alpha: 0,
-            dialog_sprite: None,
             visuals: Vec::new(),
             damage: Vec::new(),
         };
@@ -436,14 +420,9 @@ impl Editor {
         self.view.zoom()
     }
 
-    /// There are edits since the last save.
+    /// There are edits: copying or saving them closes the window, so the file never has any.
     pub fn dirty(&self) -> bool {
-        self.objects != self.saved
-    }
-
-    /// The dialog asks whether to save the edits before closing.
-    pub fn asking(&self) -> bool {
-        self.dialog.is_some()
+        !self.objects.is_empty()
     }
 
     /// The window title: the file name, with `*` before it on Windows while there are unsaved
@@ -475,25 +454,8 @@ impl Editor {
             .collect()
     }
 
-    /// The result is on the clipboard.
-    pub fn copied(&mut self, now: Instant) {
-        self.show(Notice::Copied, now);
-    }
-
-    /// The save finished; `name` when it went into a new file.
-    pub fn saved(&mut self, name: Option<String>, now: Instant) {
-        if let Some(objects) = self.saving.take() {
-            self.saved = objects;
-        }
-        if let Some(name) = name {
-            self.name = name;
-            self.has_file = true;
-        }
-        self.show(Notice::Saved, now);
-    }
-
+    /// [`Request::SaveAndClose`] or [`Request::DragFile`] failed: the window stays open.
     pub fn failed(&mut self, reason: &'static str, now: Instant) {
-        self.saving = None;
         self.show(Notice::Failed(reason), now);
     }
 
@@ -562,16 +524,14 @@ impl Editor {
                 }
             }
             Input::Scroll { dx, dy } => {
-                if self.dialog.is_none() && self.view.scrolls() {
+                if self.view.scrolls() {
                     self.view.scroll(dx, dy);
                     self.follow_pointer(now);
                 }
             }
             Input::Zoom { x, y, steps } => {
-                if self.dialog.is_none() {
-                    self.view.zoom_steps(steps, x, y);
-                    self.follow_pointer(now);
-                }
+                self.view.zoom_steps(steps, x, y);
+                self.follow_pointer(now);
             }
             Input::Key { key, ctrl, shift } => {
                 self.shift = shift;
@@ -593,21 +553,17 @@ impl Editor {
             } => {
                 self.view.resize((width, height), scale);
                 self.toolbar = Toolbar::at((width, height), scale);
-                if let Some(d) = &mut self.dialog {
-                    d.layout = Dialog::of((width, height), scale, &self.name);
-                }
                 self.follow_pointer(now);
             }
             Input::Theme { dark } => self.palette = Palette::of(dark),
-            Input::Close => {
-                if self.dialog.is_none() {
-                    self.close_or_ask();
-                }
-            }
+            Input::Close => self.close(),
             Input::Blur => {
                 self.space = false;
-                if matches!(self.drag, Drag::Out { .. }) {
-                    // Lost, not released: no hint. A file drag in progress ends with DragEnded.
+                if matches!(self.drag, Drag::Out { started: true, .. }) {
+                    // A file drag in progress ends with DragEnded: a drop on the desktop takes
+                    // the focus before the drag reports it.
+                } else if matches!(self.drag, Drag::Out { .. }) {
+                    // Lost, not released: no hint.
                     self.drag = Drag::None;
                 } else if let Some((x, y)) = self.pointer
                     && !matches!(self.drag, Drag::None)
@@ -615,10 +571,14 @@ impl Editor {
                     self.on_up(x, y, now);
                 }
             }
-            Input::DragEnded => {
+            Input::DragEnded { dropped } => {
                 if matches!(self.drag, Drag::Out { .. }) {
                     self.drag = Drag::None;
                     self.follow_pointer(now);
+                }
+                // The file went where it was meant to: the window's work is done.
+                if dropped {
+                    self.close();
                 }
             }
         }
@@ -662,9 +622,6 @@ impl Editor {
 
     fn target(&self, x: f32, y: f32) -> Target {
         let (xi, yi) = (x.floor() as i32, y.floor() as i32);
-        if let Some(d) = &self.dialog {
-            return Target::Dialog(d.layout.hit(xi, yi));
-        }
         if let Some(hit) = self.toolbar.hit(xi, yi) {
             return Target::Toolbar(hit);
         }
@@ -720,12 +677,6 @@ impl Editor {
         };
         self.zoom_hover = target == Target::ZoomLabel;
         self.drag_hover = target == Target::DragOut;
-        if let Some(d) = &mut self.dialog {
-            d.hover = match target {
-                Target::Dialog(b) => b,
-                _ => None,
-            };
-        }
         self.tip = match (self.tip, self.hover_button) {
             (Some(tip), Some(b)) if tip.0 == b => Some(tip),
             (_, Some(b)) => Some((b, now, !matches!(self.drag, Drag::None))),
@@ -802,11 +753,7 @@ impl Editor {
                     self.requests.push(Request::DragFile);
                 }
             }
-            Drag::None
-            | Drag::Button(_)
-            | Drag::ZoomLabel
-            | Drag::Dialog(_)
-            | Drag::Out { started: true, .. } => {}
+            Drag::None | Drag::Button(_) | Drag::ZoomLabel | Drag::Out { started: true, .. } => {}
         }
     }
 
@@ -819,8 +766,7 @@ impl Editor {
         }
         let target = self.target(x, y);
         self.drag = match target {
-            Target::Dialog(Some(b)) => Drag::Dialog(b),
-            Target::Dialog(None) | Target::Toolbar(None) => Drag::None,
+            Target::Toolbar(None) => Drag::None,
             Target::Toolbar(Some(b)) if self.enabled(b) => Drag::Button(b),
             Target::Toolbar(Some(_)) => Drag::None,
             Target::ZoomLabel => Drag::ZoomLabel,
@@ -946,11 +892,6 @@ impl Editor {
                     }
                 }
             }
-            Drag::Dialog(b) => {
-                if target == Target::Dialog(Some(b)) {
-                    self.choose(b);
-                }
-            }
             Drag::Out { started: false, .. } => {
                 if target == Target::DragOut {
                     self.show(Notice::DragHint, now);
@@ -976,9 +917,9 @@ impl Editor {
             Button::Width(w) => self.set_width(w),
             Button::Undo => self.undo(),
             Button::Redo => self.redo(),
-            Button::Copy => self.requests.push(Request::Copy),
-            Button::Save => self.save(),
-            Button::Close => self.close_or_ask(),
+            Button::Copy => self.copy_and_close(),
+            Button::Save => self.save_and_close(),
+            Button::Close => self.close(),
         }
     }
 
@@ -1032,44 +973,32 @@ impl Editor {
         }
     }
 
-    fn save(&mut self) {
-        self.saving = Some(self.objects.clone());
-        self.requests.push(Request::Save);
+    /// Copies the result and closes; the edits go into the file too, when there is one.
+    fn copy_and_close(&mut self) {
+        self.requests.push(Request::SaveAndClose {
+            file: self.has_file && self.dirty(),
+            copy: true,
+        });
     }
 
-    fn close_or_ask(&mut self) {
+    /// Saves the result (into a new file when there is none), copies it and closes.
+    fn save_and_close(&mut self) {
+        self.requests.push(Request::SaveAndClose {
+            file: self.dirty() || !self.has_file,
+            copy: true,
+        });
+    }
+
+    /// Closes; edits are never dropped, so with edits this is [`Self::save_and_close`].
+    fn close(&mut self) {
         if self.dirty() {
-            self.dialog = Some(DialogState {
-                layout: Dialog::of(self.window(), self.scale(), &self.name),
-                hover: None,
-            });
-            self.tip = None;
+            self.save_and_close();
         } else {
             self.requests.push(Request::Close);
         }
     }
 
-    fn choose(&mut self, b: DialogButton) {
-        self.dialog = None;
-        match b {
-            DialogButton::Discard => self.requests.push(Request::Close),
-            DialogButton::Cancel => {}
-            DialogButton::Save => self.requests.push(Request::SaveAndClose {
-                file: true,
-                copy: true,
-            }),
-        }
-    }
-
     fn on_key(&mut self, key: Key, ctrl: bool, shift: bool, now: Instant) {
-        if self.dialog.is_some() {
-            match key {
-                Key::Enter => self.choose(DialogButton::Save),
-                Key::Escape => self.choose(DialogButton::Cancel),
-                _ => {}
-            }
-            return;
-        }
         match key {
             Key::Shift => return self.follow_pointer(now),
             Key::Space => {
@@ -1090,7 +1019,7 @@ impl Editor {
             _ => {}
         }
         match (key, ctrl) {
-            (Key::Escape, _) => self.close_or_ask(),
+            (Key::Escape, _) => self.close(),
             (Key::Enter, _) => {
                 let file = self.destination.file() && (self.dirty() || !self.has_file);
                 self.requests.push(Request::SaveAndClose {
@@ -1126,8 +1055,8 @@ impl Editor {
                 'z' if shift => self.redo(),
                 'z' => self.undo(),
                 'y' if self.os == Os::Windows => self.redo(),
-                'c' => self.requests.push(Request::Copy),
-                's' => self.save(),
+                'c' => self.copy_and_close(),
+                's' => self.save_and_close(),
                 '0' => self.view.fit(),
                 '1' => self.view.actual_size(),
                 _ => {}
@@ -1163,7 +1092,7 @@ impl Editor {
             Drag::Handle { index, handle, .. } => {
                 return Cursor::Resize(self.objects[*index].handle_axis(*handle));
             }
-            Drag::Button(_) | Drag::ZoomLabel | Drag::Dialog(_) => return Cursor::Arrow,
+            Drag::Button(_) | Drag::ZoomLabel => return Cursor::Arrow,
             Drag::Out { .. } => return Cursor::Grabbing,
             Drag::None => {}
         }
@@ -1171,7 +1100,7 @@ impl Editor {
             return Cursor::Arrow;
         };
         match self.target(x, y) {
-            Target::Dialog(_) | Target::Toolbar(_) | Target::ZoomLabel => Cursor::Arrow,
+            Target::Toolbar(_) | Target::ZoomLabel => Cursor::Arrow,
             Target::DragOut => Cursor::Grab,
             _ if self.space => Cursor::Grab,
             Target::Handle(h) => match self.selected {
@@ -1276,9 +1205,7 @@ impl Editor {
 
         let tip = self
             .tip
-            .filter(|&(_, since, hidden)| {
-                !hidden && now >= since + TOOLTIP_DELAY && self.dialog.is_none()
-            })
+            .filter(|&(_, since, hidden)| !hidden && now >= since + TOOLTIP_DELAY)
             .map(|(b, ..)| b)
             .filter(|b| b.tooltip(self.os).is_some());
         let os = self.os;
@@ -1318,18 +1245,6 @@ impl Editor {
             notice.map(|n| hash((common, n))),
             || {
                 let (icon, icon_color, text, color) = match notice? {
-                    Notice::Copied => (
-                        Icon::Check,
-                        palette.success,
-                        "Скопировано".to_string(),
-                        palette.text_primary,
-                    ),
-                    Notice::Saved => (
-                        Icon::Check,
-                        palette.success,
-                        "Сохранено и скопировано".to_string(),
-                        palette.text_primary,
-                    ),
                     Notice::Failed(reason) => (
                         Icon::Alert,
                         palette.danger,
@@ -1354,23 +1269,6 @@ impl Editor {
             let level = (t_in.min(t_out).min(1.0) * 16.0).round();
             (level * 255.0 / 16.0) as u8
         });
-
-        let dialog = self.dialog.as_ref().map(|d| (d.layout.clone(), d.hover));
-        let pressed = match self.drag {
-            Drag::Dialog(b) => Some(b),
-            _ => None,
-        };
-        keep(
-            &mut self.dialog_sprite,
-            dialog
-                .as_ref()
-                .map(|(layout, hover)| hash((common, layout.rect, *hover, pressed))),
-            || {
-                let (layout, hover) = dialog?;
-                let sprite = layout.render(hover, pressed, palette)?;
-                Some((sprite, Point::new(layout.rect.x, layout.rect.y)))
-            },
-        );
 
         let visuals = self.visuals();
         self.damage.extend(diff(&self.visuals, &visuals));
@@ -1422,13 +1320,6 @@ impl Editor {
                 id: 5,
                 rect: p.rect(),
                 key: p.key ^ self.notice_alpha as u64,
-            });
-        }
-        if let Some(p) = &self.dialog_sprite {
-            v.push(Visual {
-                id: 6,
-                rect: whole,
-                key: p.key,
             });
         }
         v
@@ -1496,11 +1387,6 @@ impl Editor {
                 local,
                 self.notice_alpha,
             );
-        }
-        if let Some(p) = &self.dialog_sprite {
-            canvas::fill(&mut dst, local, self.palette.scrim);
-            let r = p.rect();
-            canvas::draw_sprite(&mut dst, &p.sprite.pixmap, at(Point::new(r.x, r.y)), local);
         }
     }
 }

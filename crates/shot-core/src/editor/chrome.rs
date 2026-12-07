@@ -1,5 +1,5 @@
 //! The editor's chrome (`docs/design/editor.md`, "Toolbar", "Tooltip", "Zoom label", "Drag-out
-//! button", "Notice", "Unsaved edits"): where each piece lies in the window, and each piece drawn
+//! button", "Notice"): where each piece lies in the window, and each piece drawn
 //! with its shadow into a sprite of its own, which the editor composes over the image.
 
 use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -13,8 +13,8 @@ use crate::hotkey::Os;
 use crate::icons::{self, Icon};
 use crate::text;
 use crate::theme::{
-    Color, Palette, RADIUS_LG, RADIUS_MD, RADIUS_SM, SHADOW_LG, SHADOW_MD, SHADOW_SM, Shadow,
-    TYPE_BODY, TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_LABEL, TYPE_TITLE, scaled, stroke,
+    Color, Palette, RADIUS_MD, RADIUS_SM, SHADOW_MD, SHADOW_SM, Shadow, TYPE_BODY, TYPE_CAPTION,
+    TYPE_LABEL, scaled, stroke,
 };
 
 const TOOLBAR_W: f32 = 888.0;
@@ -43,11 +43,6 @@ const NOTICE_H: f32 = 32.0;
 const NOTICE_PAD: f32 = 12.0;
 const NOTICE_ICON: f32 = 16.0;
 const NOTICE_GAP: f32 = 8.0;
-const DIALOG_W: f32 = 400.0;
-const DIALOG_PAD: f32 = 24.0;
-const DIALOG_BUTTON_H: f32 = 32.0;
-const DIALOG_BUTTON_PAD: f32 = 12.0;
-const DIALOG_BUTTON_GAP: f32 = 8.0;
 
 /// A control of the toolbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -126,13 +121,18 @@ impl Button {
             Button::Tool(Tool::Ellipse) => ("Эллипс", "O"),
             Button::Tool(Tool::Counter(Counting::Numbers)) => ("Счётчик 1, 2, 3", "N"),
             Button::Tool(Tool::Counter(Counting::Letters)) => ("Счётчик A, B, C", "N"),
-            Button::Undo => ("Отменить", if mac { "Cmd+Z" } else { "Ctrl+Z" }),
+            // macOS writes shortcuts with the modifier signs in its own order, as its menus do.
+            Button::Undo => ("Отменить", if mac { "\u{2318}Z" } else { "Ctrl+Z" }),
             Button::Redo => (
                 "Повторить",
-                if mac { "Cmd+Shift+Z" } else { "Ctrl+Shift+Z" },
+                if mac {
+                    "\u{21E7}\u{2318}Z"
+                } else {
+                    "Ctrl+Shift+Z"
+                },
             ),
-            Button::Copy => ("Копировать", if mac { "Cmd+C" } else { "Ctrl+C" }),
-            Button::Save => ("Сохранить", if mac { "Cmd+S" } else { "Ctrl+S" }),
+            Button::Copy => ("Копировать", if mac { "\u{2318}C" } else { "Ctrl+C" }),
+            Button::Save => ("Сохранить", if mac { "\u{2318}S" } else { "Ctrl+S" }),
             Button::Close => ("Закрыть", "Esc"),
             Button::Color(_) | Button::Width(_) => return None,
         })
@@ -643,193 +643,10 @@ pub fn notice(
     Some((sprite, at))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DialogButton {
-    Discard,
-    Cancel,
-    Save,
-}
-
-impl DialogButton {
-    fn text(self) -> &'static str {
-        match self {
-            DialogButton::Discard => "Не сохранять",
-            DialogButton::Cancel => "Отмена",
-            DialogButton::Save => "Сохранить",
-        }
-    }
-}
-
-/// The unsaved-edits dialog: where it lies, its text lines and its buttons, in window px.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Dialog {
-    pub rect: Rect,
-    lines: Vec<String>,
-    pub buttons: [(DialogButton, Rect); 3],
-    scale: f32,
-}
-
-const DIALOG_TITLE: &str = "Сохранить правки?";
-
-impl Dialog {
-    pub fn of(window: (u32, u32), s: f32, name: &str) -> Self {
-        let pad = scaled(DIALOG_PAD, s);
-        let w = scaled(DIALOG_W, s);
-        let room = (w - 2 * pad) as f32;
-        let lines = wrap(&format!("В «{name}» есть несохранённые правки."), room, s);
-        let text_h = scaled(TYPE_TITLE.line_height, s)
-            + scaled(8.0, s)
-            + lines.len() as i32 * scaled(TYPE_BODY.line_height, s);
-        let button_h = scaled(DIALOG_BUTTON_H, s);
-        let h = pad + text_h + scaled(24.0, s) + button_h + pad;
-        let rect = Rect::new((window.0 as i32 - w) / 2, (window.1 as i32 - h) / 2, w, h);
-        let button_w = |b: DialogButton| {
-            text::width(TYPE_BODY_STRONG, s, b.text()).ceil() as i32
-                + 2 * scaled(DIALOG_BUTTON_PAD, s)
-        };
-        let y = rect.bottom() - pad - button_h;
-        let gap = scaled(DIALOG_BUTTON_GAP, s);
-        let save_w = button_w(DialogButton::Save);
-        let cancel_w = button_w(DialogButton::Cancel);
-        let save_x = rect.right() - pad - save_w;
-        let cancel_x = save_x - gap - cancel_w;
-        let buttons = [
-            (
-                DialogButton::Discard,
-                Rect::new(rect.x + pad, y, button_w(DialogButton::Discard), button_h),
-            ),
-            (
-                DialogButton::Cancel,
-                Rect::new(cancel_x, y, cancel_w, button_h),
-            ),
-            (DialogButton::Save, Rect::new(save_x, y, save_w, button_h)),
-        ];
-        Self {
-            rect,
-            lines,
-            buttons,
-            scale: s,
-        }
-    }
-
-    pub fn hit(&self, x: i32, y: i32) -> Option<DialogButton> {
-        self.buttons
-            .iter()
-            .find(|(_, r)| r.contains(x, y))
-            .map(|(b, _)| *b)
-    }
-
-    pub fn render(
-        &self,
-        hover: Option<DialogButton>,
-        pressed: Option<DialogButton>,
-        palette: &Palette,
-    ) -> Option<Sprite> {
-        let s = self.scale;
-        let mut sprite = panel(
-            self.rect.width,
-            self.rect.height,
-            RADIUS_LG,
-            SHADOW_LG,
-            palette.surface_base,
-            palette,
-            s,
-        )?;
-        let (dx, dy) = (sprite.inner.x - self.rect.x, sprite.inner.y - self.rect.y);
-        let pixmap = &mut sprite.pixmap;
-        let pad = scaled(DIALOG_PAD, s);
-        let x = (self.rect.x + pad + dx) as f32;
-        let mut top = (self.rect.y + pad + dy) as f32;
-        text::draw(
-            pixmap,
-            TYPE_TITLE,
-            s,
-            DIALOG_TITLE,
-            x,
-            top,
-            &paint(palette.text_primary),
-        );
-        top += (scaled(TYPE_TITLE.line_height, s) + scaled(8.0, s)) as f32;
-        for line in &self.lines {
-            text::draw(
-                pixmap,
-                TYPE_BODY,
-                s,
-                line,
-                x,
-                top,
-                &paint(palette.text_secondary),
-            );
-            top += scaled(TYPE_BODY.line_height, s) as f32;
-        }
-        for &(b, r) in &self.buttons {
-            let r = r.offset(dx, dy);
-            let a = Area::new(r.x as f32, r.y as f32, r.width as f32, r.height as f32);
-            let down = pressed == Some(b) && hover == Some(b);
-            let radius = RADIUS_SM * s;
-            let text_color = if b == DialogButton::Save {
-                let fill = if down {
-                    palette.accent_pressed
-                } else if hover == Some(b) {
-                    palette.accent_hover
-                } else {
-                    palette.accent_solid
-                };
-                draw::fill_round_rect(pixmap, a, radius, fill);
-                palette.text_on_accent
-            } else {
-                if down {
-                    draw::fill_round_rect(pixmap, a, radius, palette.fill_pressed);
-                } else if hover == Some(b) {
-                    draw::fill_round_rect(pixmap, a, radius, palette.fill_hover);
-                }
-                draw::border_inside(
-                    pixmap,
-                    a,
-                    radius,
-                    stroke(1.0, s) as f32,
-                    palette.border_strong,
-                );
-                palette.text_primary
-            };
-            label(
-                pixmap,
-                TYPE_BODY_STRONG,
-                s,
-                b.text(),
-                a.x + scaled(DIALOG_BUTTON_PAD, s) as f32,
-                (a.y, a.h),
-                text_color,
-            );
-        }
-        Some(sprite)
-    }
-}
-
-/// `text` broken at spaces into lines no wider than `room`; a word wider than `room` gets a line
-/// of its own.
-fn wrap(text: &str, room: f32, s: f32) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in text.split(' ') {
-        let candidate = if line.is_empty() {
-            word.to_string()
-        } else {
-            format!("{line} {word}")
-        };
-        if line.is_empty() || text::width(TYPE_BODY, s, &candidate) <= room {
-            line = candidate;
-        } else {
-            lines.push(std::mem::replace(&mut line, word.to_string()));
-        }
-    }
-    lines.push(line);
-    lines
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotkey::Hotkey;
     use crate::theme::{DARK, LIGHT};
 
     #[test]
@@ -861,6 +678,22 @@ mod tests {
     }
 
     #[test]
+    fn tooltips_write_shortcuts_as_the_os_does() {
+        let keys = |os| {
+            [Button::Undo, Button::Redo, Button::Copy, Button::Save]
+                .map(|b| b.tooltip(os).unwrap().1)
+        };
+        assert_eq!(
+            keys(Os::Windows),
+            ["Ctrl+Z", "Ctrl+Shift+Z", "Ctrl+C", "Ctrl+S"]
+        );
+        assert_eq!(keys(Os::MacOs), ["⌘Z", "⇧⌘Z", "⌘C", "⌘S"]);
+        // The same signs and order as the hotkey caps.
+        let redo = Hotkey::parse("Cmd+Shift+Z").unwrap().display(Os::MacOs);
+        assert_eq!(Button::Redo.tooltip(Os::MacOs).unwrap().1, redo);
+    }
+
+    #[test]
     fn renders_every_piece() {
         for (palette, s) in [(&LIGHT, 1.0), (&DARK, 1.5)] {
             let t = Toolbar::at((1440, 900), s);
@@ -879,6 +712,8 @@ mod tests {
             let (tip, at) = tooltip(&t, Button::Undo, Os::Windows, (1440, 900), palette).unwrap();
             assert!(at.y > t.rect.bottom());
             assert!(tip.pixmap.width() > 0);
+            let (mac, _) = tooltip(&t, Button::Redo, Os::MacOs, (1440, 900), palette).unwrap();
+            assert!(mac.pixmap.width() > 0);
             let r = zoom_label_rect((1440, 900), s, 100);
             assert!(zoom_label(r, s, 100, true, palette).is_some());
             let r = drag_out_rect((1440, 900), s);
@@ -895,21 +730,7 @@ mod tests {
                 )
                 .is_some()
             );
-            let d = Dialog::of((1440, 900), s, "Shot 2026-10-22 17-03-15.png");
-            assert!(d.render(Some(DialogButton::Save), None, palette).is_some());
         }
-    }
-
-    #[test]
-    fn dialog_wraps_and_places_buttons() {
-        let d = Dialog::of((960, 600), 1.0, "Shot 2026-10-22 17-03-15.png");
-        assert_eq!(d.rect.width, 400);
-        assert!(d.lines.len() >= 2, "{:?}", d.lines);
-        let [(_, discard), (_, cancel), (_, save)] = d.buttons;
-        assert_eq!(discard.x, d.rect.x + 24);
-        assert_eq!(save.right(), d.rect.right() - 24);
-        assert_eq!(cancel.right() + 8, save.x);
-        assert_eq!(d.hit(save.x + 2, save.y + 2), Some(DialogButton::Save));
     }
 
     #[test]

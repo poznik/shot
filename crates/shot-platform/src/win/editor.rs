@@ -52,8 +52,6 @@ use super::drag::{self, DragImage};
 use super::system::apps_use_dark_theme;
 
 const CLASS: PCWSTR = w!("ShotEditor");
-/// Posted by [`EditorNotifier::notify`], from any thread.
-const WM_EDITOR_NOTIFY: u32 = WM_APP + 0x40;
 /// Posted by [`EditorRef::set_theme`]: `wParam` bit 0 is dark, bit 1 follows the system.
 const WM_EDITOR_THEME: u32 = WM_APP + 0x41;
 /// Posted to look at the system theme again after a settings change arrived mid-event.
@@ -119,11 +117,9 @@ pub enum WindowEvent {
     Input(Input),
     /// The time set with [`EditorWindow::set_timer`] has come.
     Timer,
-    /// [`EditorNotifier::notify`] was called.
-    Notify,
     /// The drag of [`EditorWindow::drag_file`] is over, or did not start: tell the editor
-    /// [`Input::DragEnded`].
-    DragEnded(windows::core::Result<()>),
+    /// [`Input::DragEnded`]; true when a target took the file, and what told so.
+    DragEnded(windows::core::Result<(bool, String)>),
 }
 
 /// Owns the editor; gets every event of its window. After [`Input::Resize`] — also the first
@@ -168,17 +164,6 @@ struct Host {
     flags: Rc<Flags>,
 }
 
-/// Wakes the window's handler with [`WindowEvent::Notify`] from any thread.
-#[derive(Clone, Copy)]
-pub struct EditorNotifier(isize);
-
-impl EditorNotifier {
-    pub fn notify(&self) {
-        let hwnd = HWND(self.0 as *mut _);
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_EDITOR_NOTIFY, WPARAM(0), LPARAM(0)) };
-    }
-}
-
 /// An open editor window, for the app.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct EditorRef(isize);
@@ -198,8 +183,8 @@ impl EditorRef {
         let _ = unsafe { PostMessageW(Some(self.hwnd()), WM_EDITOR_THEME, WPARAM(wp), LPARAM(0)) };
     }
 
-    /// Closes the window as its close button does, before returning: with edits it stays and
-    /// asks first, in front.
+    /// Closes the window as its close button does, before returning: edits are saved first, and
+    /// when that fails the window stays, in front.
     pub fn ask_close(&self) {
         unsafe {
             SendMessageW(self.hwnd(), WM_CLOSE, None, None);
@@ -296,10 +281,6 @@ impl EditorWindow {
             let _ = SetForegroundWindow(hwnd);
         }
         Ok(EditorRef(hwnd.0 as isize))
-    }
-
-    pub fn notifier(&self) -> EditorNotifier {
-        EditorNotifier(self.hwnd.0 as isize)
     }
 
     /// The client area's size in physical px.
@@ -795,10 +776,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_TIMER if wp.0 == TIMER_ID => {
                 let _ = KillTimer(Some(hwnd), TIMER_ID);
                 dispatch(hwnd, host, WindowEvent::Timer);
-                LRESULT(0)
-            }
-            WM_EDITOR_NOTIFY => {
-                dispatch(hwnd, host, WindowEvent::Notify);
                 LRESULT(0)
             }
             WM_EDITOR_THEME => {

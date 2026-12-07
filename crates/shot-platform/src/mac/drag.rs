@@ -45,9 +45,10 @@ define_class!(
         }
 
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
-        fn ended(&self, _session: &NSDraggingSession, _at: NSPoint, _operation: NSDragOperation) {
+        fn ended(&self, _session: &NSDraggingSession, _at: NSPoint, operation: NSDragOperation) {
             if let Some(id) = DRAGGING.take() {
-                super::editor::drag_ended(id, Ok(()));
+                let how = format!("operation {}", operation.0);
+                super::editor::drag_ended(id, Ok((operation != NSDragOperation::None, how)));
             }
         }
     }

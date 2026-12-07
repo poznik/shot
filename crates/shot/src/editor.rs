@@ -1,24 +1,20 @@
 //! The editor: `shot-core` edits and draws it, `shot-platform` gives it a window; this
 //! ties both to the clipboard and to files.
 
-use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use shot_core::draw::{IntSize, Pixmap, thumbnail};
-use shot_core::editor::{EDGE, Editor, Input, Open, Request, view};
+use shot_core::editor::{EDGE, Editor, Input, NO_CLIPBOARD, Open, Request, view};
 use shot_core::geom::{Point, Rect};
 use shot_core::image::{BgrxView, Decoded, decode_png};
 use shot_core::naming::{LocalTime, capture_file_name, replace_png, save_captures};
 use shot_core::preview::failure_reason;
 use shot_core::settings::Destination;
-use shot_platform::sys::{
-    self, Clipboard, EditorHandler, EditorNotifier, EditorRef, EditorWindow, WindowEvent,
-};
+use shot_platform::sys::{self, Clipboard, EditorHandler, EditorRef, EditorWindow, WindowEvent};
 
 use crate::app::{BASE_DPI, OS, ms};
 use crate::log::log;
@@ -50,8 +46,6 @@ pub struct Context {
 /// An open editor, for the app.
 pub struct EditorUi {
     window: EditorRef,
-    /// The editor asks whether to save its edits.
-    asking: Rc<Cell<bool>>,
 }
 
 impl EditorUi {
@@ -61,11 +55,6 @@ impl EditorUi {
 
     pub fn window(&self) -> EditorRef {
         self.window
-    }
-
-    /// The editor asks whether to save its edits before it closes.
-    pub fn asking(&self) -> bool {
-        self.asking.get()
     }
 }
 
@@ -138,7 +127,6 @@ pub fn open(source: Source, context: Context, clicked: Instant) -> Option<Editor
         now,
     );
     let title = editor.title();
-    let asking = Rc::new(Cell::new(false));
     let session = Session {
         editor,
         clipboard: context.clipboard,
@@ -148,12 +136,7 @@ pub fn open(source: Source, context: Context, clicked: Instant) -> Option<Editor
         dpi: image_scale * BASE_DPI,
         scratch: Vec::new(),
         title: title.clone(),
-        notifier: None,
-        saving: None,
-        queued: None,
-        renamed: None,
         opened: Some((clicked, t_decoded)),
-        asking: asking.clone(),
     };
     match EditorWindow::open(
         &title,
@@ -163,7 +146,7 @@ pub fn open(source: Source, context: Context, clicked: Instant) -> Option<Editor
         context.follow_system,
         Box::new(session),
     ) {
-        Ok(window) => Some(EditorUi { window, asking }),
+        Ok(window) => Some(EditorUi { window }),
         Err(e) => {
             log!("editor window: {e}");
             None
@@ -175,7 +158,7 @@ pub fn open(source: Source, context: Context, clicked: Instant) -> Option<Editor
 struct Session {
     editor: Editor,
     clipboard: Rc<Clipboard>,
-    /// The file saving overwrites; `None` until a capture that was only copied is saved.
+    /// The file saving overwrites; `None` for a capture that was only copied.
     file: Option<PathBuf>,
     out_dir: PathBuf,
     /// When the capture was taken: names its file when it gets one.
@@ -185,26 +168,14 @@ struct Session {
     /// Canvas memory kept between frames: fresh memory costs its zeroing on every frame.
     scratch: Vec<u8>,
     title: String,
-    notifier: Option<EditorNotifier>,
-    /// The save running in the background; it returns the new file, if it made one.
-    saving: Option<JoinHandle<io::Result<Option<PathBuf>>>>,
-    /// The result of a save asked for while another ran: it starts when that one is done.
-    queued: Option<Pixmap>,
-    /// The name of a file a save made, for the editor once the last save is done.
-    renamed: Option<String>,
     /// For the log of the first frame: when the editor was asked for, and how long reading the
     /// image took.
     opened: Option<(Instant, std::time::Duration)>,
-    /// Shared with [`EditorUi`].
-    asking: Rc<Cell<bool>>,
 }
 
 impl EditorHandler for Session {
     fn event(&mut self, window: &mut EditorWindow, event: WindowEvent) {
         let now = Instant::now();
-        if self.notifier.is_none() {
-            self.notifier = Some(window.notifier());
-        }
         let mut whole = false;
         match event {
             WindowEvent::Input(input) => {
@@ -212,12 +183,19 @@ impl EditorHandler for Session {
                 self.editor.handle(input, now);
             }
             WindowEvent::Timer => self.editor.tick(now),
-            WindowEvent::Notify => self.take_save(now),
             WindowEvent::DragEnded(result) => {
-                if let Err(e) = result {
-                    log!("editor: drag failed: {e}");
-                }
-                self.editor.handle(Input::DragEnded, now);
+                let dropped = match result {
+                    Ok((dropped, how)) => {
+                        let what = if dropped { "dropped" } else { "dropped off" };
+                        log!("editor: drag {what} ({how})");
+                        dropped
+                    }
+                    Err(e) => {
+                        log!("editor: drag failed: {e}");
+                        false
+                    }
+                };
+                self.editor.handle(Input::DragEnded { dropped }, now);
             }
         }
         for request in self.editor.take_requests() {
@@ -230,7 +208,6 @@ impl EditorHandler for Session {
             self.title = title;
         }
         window.set_cursor(self.editor.cursor());
-        self.asking.set(self.editor.asking());
         window.set_timer(
             self.editor
                 .next_deadline()
@@ -250,44 +227,25 @@ impl EditorHandler for Session {
 impl Session {
     fn run(&mut self, window: &EditorWindow, request: Request, now: Instant) {
         match request {
-            Request::Copy => {
-                if self.copy(&self.editor.result()) {
-                    self.editor.copied(now);
-                }
-            }
-            Request::Save => {
-                let result = self.editor.result();
-                self.copy(&result);
-                if self.saving.is_some() {
-                    self.queued = Some(result);
-                } else {
-                    self.start_save(result);
-                }
-            }
             Request::SaveAndClose { file, copy } => {
                 let result = self.editor.result();
-                if copy {
-                    self.copy(&result);
+                // The window stays open with the edits when they went nowhere.
+                if copy && !self.copy(&result) {
+                    self.editor.failed(NO_CLIPBOARD, now);
+                    return;
                 }
-                if file {
-                    // A save still running writes the same file: it finishes first.
-                    self.queued = None;
-                    if let Some(saving) = self.saving.take()
-                        && let Ok(Ok(Some(path))) = saving.join()
-                    {
-                        self.file = Some(path);
-                    }
-                    if let Err(e) = save(
+                if file
+                    && let Err(e) = save(
                         &result,
-                        self.file.clone(),
+                        self.file.as_deref(),
                         &self.out_dir,
                         self.time,
                         self.dpi,
-                    ) {
-                        log!("editor: not saved: {e}");
-                        self.editor.failed(failure_reason(&e), now);
-                        return;
-                    }
+                    )
+                {
+                    log!("editor: not saved: {e}");
+                    self.editor.failed(failure_reason(&e), now);
+                    return;
                 }
                 window.close();
             }
@@ -297,7 +255,7 @@ impl Session {
     }
 
     /// Drags the result out of the window as a file: the capture's own file when it has all the
-    /// edits, or else a copy written for the drag. Dragging saves nothing.
+    /// edits, or else a copy written for the drag. A drop closes the editor, which saves the edits.
     fn drag(&mut self, window: &EditorWindow, now: Instant) {
         let t0 = Instant::now();
         let result = self.editor.result();
@@ -313,7 +271,7 @@ impl Session {
                     Ok(path) => path,
                     Err(e) => {
                         log!("editor: nothing to drag: {e}");
-                        self.editor.handle(Input::DragEnded, now);
+                        self.editor.handle(Input::DragEnded { dropped: false }, now);
                         self.editor.failed(failure_reason(&e), now);
                         return;
                     }
@@ -339,51 +297,6 @@ impl Session {
             Err(e) => {
                 log!("editor: clipboard failed: {e}");
                 false
-            }
-        }
-    }
-
-    fn start_save(&mut self, image: Pixmap) {
-        let (file, dir, time, dpi) = (self.file.clone(), self.out_dir.clone(), self.time, self.dpi);
-        let notifier = self.notifier;
-        self.saving = Some(thread::spawn(move || {
-            let result = save(&image, file, &dir, time, dpi);
-            if let Some(n) = notifier {
-                n.notify();
-            }
-            result
-        }));
-    }
-
-    /// A background save may be done: tells the editor, or starts the save that waited for it.
-    fn take_save(&mut self, now: Instant) {
-        if !self.saving.as_ref().is_some_and(JoinHandle::is_finished) {
-            return;
-        }
-        let Some(saving) = self.saving.take() else {
-            return;
-        };
-        let result = saving
-            .join()
-            .unwrap_or_else(|_| Err(io::Error::other("the save stopped")));
-        match result {
-            Ok(new) => {
-                if let Some(path) = new {
-                    self.renamed = path.file_name().map(|n| n.to_string_lossy().into_owned());
-                    self.file = Some(path);
-                }
-                if let Some(next) = self.queued.take() {
-                    return self.start_save(next);
-                }
-                self.editor.saved(self.renamed.take(), now);
-            }
-            Err(e) => {
-                log!("editor: not saved: {e}");
-                // A later save may still go through.
-                if let Some(next) = self.queued.take() {
-                    return self.start_save(next);
-                }
-                self.editor.failed(failure_reason(&e), now);
             }
         }
     }
@@ -432,25 +345,22 @@ impl Session {
     }
 }
 
-/// Writes `image` over `file`, or into a new file in `dir` when there is none; returns the new
-/// file.
+/// Writes `image` over `file`, or into a new file in `dir` when there is none.
 fn save(
     image: &Pixmap,
-    file: Option<PathBuf>,
+    file: Option<&Path>,
     dir: &Path,
     time: LocalTime,
     dpi: f32,
-) -> io::Result<Option<PathBuf>> {
+) -> io::Result<()> {
     let t0 = Instant::now();
     let view = view_of(image);
-    let result = match file {
-        Some(path) => replace_png(&path, view, dpi).map(|()| (path, false)),
+    let path = match file {
+        Some(path) => replace_png(path, view, dpi).map(|()| path.to_path_buf()),
         None => save_captures(dir, time, &[(view, dpi)])
             .pop()
-            .unwrap_or_else(|| Err(io::Error::other("nothing saved")))
-            .map(|path| (path, true)),
-    };
-    let (path, new) = result?;
+            .unwrap_or_else(|| Err(io::Error::other("nothing saved"))),
+    }?;
     log!(
         "editor: saved {} ({}x{}) in {:.1} ms",
         path.display(),
@@ -458,7 +368,7 @@ fn save(
         image.height(),
         ms(t0.elapsed())
     );
-    Ok(new.then_some(path))
+    Ok(())
 }
 
 /// Writes `image` for a drag out of the window as `name` in the system's temporary folder,

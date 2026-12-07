@@ -50,7 +50,8 @@ Dragging it is dragging a file out of Explorer / Finder: the drag starts once th
 the cursor. A drop on a folder or the desktop copies the file there; a drop on a chat sends it.
 The file is the capture's own file when it has every edit, or else the result written to
 `<temp>/Shot/<name>.png` (copies older than a day are dropped there on the next drag). The
-drag is a copy, never a move, and it saves nothing. A click without a drag shows its notice.
+drag is a copy, never a move. A drop closes the editor as `Esc` does, saving unsaved edits; a
+drag dropped off nowhere leaves it open. A click without a drag shows its notice.
 
 ## Toolbar
 
@@ -95,7 +96,9 @@ when there is nothing to undo or redo.
 Shown after 500 ms of hover, 8 below the toolbar's bottom edge, centered on the button; hidden on
 press or when the cursor leaves. Height 24, padding 8 horizontal, `radius.sm`, `surface.raised`,
 1 px `border.default` inside, `shadow.sm`. The name in `type.caption` `text.primary`, then 8, then
-the shortcut in `text.secondary`: `Стрелка  A`, `Отменить  Ctrl+Z`.
+the shortcut in `text.secondary`: `Стрелка  A`, `Отменить  Ctrl+Z`. On macOS the shortcut is
+written with the modifier signs in the system's order, as macOS menus and the hotkey caps
+write it: `Отменить  ⌘Z`, `Повторить  ⇧⌘Z`.
 
 Names: Выделение, Стрелка, Линия, Прямоугольник, Эллипс, Счётчик 1, 2, 3, Счётчик A, B, C;
 Отменить, Повторить, Копировать, Сохранить, Закрыть.
@@ -162,10 +165,10 @@ Colors are the theme-independent `selection` and `selection.handle-fill` from
 | Arrow keys | Move the selected object by 1 px; with `Shift`, by 10 |
 | `Ctrl+Z` | Undo |
 | `Ctrl+Shift+Z`, and `Ctrl+Y` on Windows | Redo |
-| `Ctrl+C` | Copy the result |
-| `Ctrl+S` | Save over the same file and copy the result |
+| `Ctrl+C` | Copy the result and close; the edits go into the capture's file, if it has one |
+| `Ctrl+S` | Save over the same file (a capture without one gets a new file), copy and close |
 | `Enter` | Save per the destination setting and close |
-| `Esc` | Close; with unsaved edits, ask first |
+| `Esc` | Close; unsaved edits are saved first, as by `Ctrl+S` |
 | `Ctrl+0`, `Ctrl+1` | Fit, 100% |
 
 ## Notice
@@ -177,21 +180,14 @@ the 120 ms fade.
 
 | After | Icon | Text | Text color |
 |---|---|---|---|
-| `Ctrl+C` | `check`, `success` | Скопировано | `text.primary` |
-| `Ctrl+S` | `check`, `success` | Сохранено и скопировано | `text.primary` |
 | Save failed | `alert`, `danger` | Не сохранено: нет доступа к папке | `danger` |
+| Copy failed | `alert`, `danger` | Не сохранено: буфер обмена недоступен | `danger` |
 | A click on the drag-out button | `image`, `icon.secondary` | Перетащите в папку или чат | `text.primary` |
 
 ## Unsaved edits
 
-`Esc` or the window's close button with unsaved edits opens a dialog inside the editor window.
-
-- Scrim over the whole content: `scrim` (`#0000004D` light, `#00000080` dark).
-- Dialog: width 400, padding 24, `radius.lg`, `surface.base`, 1 px `border.default` inside,
-  `shadow.lg`, centered.
-- Title `type.title` `text.primary`: Сохранить правки? 8 below it, `type.body` `text.secondary`:
-  В «<file name>» есть несохранённые правки.
-- Buttons 24 below the text, height 32, padding 12, `radius.sm`, `type.body-strong`: Не сохранять
-  on the left; Отмена and Сохранить on the right, 8 apart. Secondary buttons: transparent, 1 px
-  `border.strong` inside, `text.primary`. Сохранить: `accent.solid`, `text.on-accent`.
-- `Enter`: Сохранить (save over the file, copy, close). `Esc`: Отмена.
+No dialog: edits are never dropped. Every way of closing the window with unsaved edits — `Esc`,
+the toolbar's close button, the window's own close button, `Выход` in the tray menu — does what
+`Ctrl+S` does: save over the file (a capture without one gets a new file), copy, close. When the
+save or the copy fails, the window stays open with the edits and shows the failure notice; `Выход`
+then leaves Shot running.

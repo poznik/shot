@@ -22,7 +22,7 @@ pub use autostart::{autostart, set_autostart};
 pub use capture::{Bitmap, capture_rects};
 pub use clipboard::Clipboard;
 pub use dialog::pick_folder;
-pub use editor::{EditorHandler, EditorNotifier, EditorRef, EditorWindow, WindowEvent};
+pub use editor::{EditorHandler, EditorRef, EditorWindow, WindowEvent};
 pub use form::{FormEvent, FormHandler, FormRef, FormWindow};
 pub use hotkey::{key_of, register_hotkey, unregister_hotkey, vk_of};
 pub use monitors::{Monitor, cursor_pos, monitors};

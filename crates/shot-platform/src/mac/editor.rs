@@ -52,11 +52,9 @@ pub enum WindowEvent {
     Input(Input),
     /// The time set with [`EditorWindow::set_timer`] has come.
     Timer,
-    /// [`EditorNotifier::notify`] was called.
-    Notify,
     /// The drag of [`EditorWindow::drag_file`] is over, or did not start: tell the editor
-    /// [`Input::DragEnded`].
-    DragEnded(Result<(), Error>),
+    /// [`Input::DragEnded`]; true when a target took the file, and what told so.
+    DragEnded(Result<(bool, String), Error>),
 }
 
 /// Owns the editor; gets every event of its window. After [`Input::Resize`] — also the first
@@ -106,18 +104,7 @@ pub struct EditorWindow {
     ns: Retained<NSWindow>,
     surface: Surface,
     flags: Rc<Flags>,
-    notify: isize,
     timer: isize,
-}
-
-/// Wakes the window's handler with [`WindowEvent::Notify`] from any thread.
-#[derive(Clone, Copy)]
-pub struct EditorNotifier(isize);
-
-impl EditorNotifier {
-    pub fn notify(&self) {
-        super::pump::post(self.0);
-    }
 }
 
 /// An open editor window, for the app.
@@ -142,8 +129,8 @@ impl EditorRef {
         set_theme(self.0, &flags, dark);
     }
 
-    /// Closes the window as its close button does, before returning: with edits it stays and
-    /// asks first, in front.
+    /// Closes the window as its close button does, before returning: edits are saved first, and
+    /// when that fails the window stays, in front.
     pub fn ask_close(&self) {
         dispatch(self.0, WindowEvent::Input(Input::Close));
         let ns = EDITORS.with_borrow(|list| {
@@ -238,7 +225,6 @@ impl EditorWindow {
             ns: ns.clone(),
             surface: Surface::new(layer),
             flags: flags.clone(),
-            notify: register(Rc::new(move || dispatch(id, WindowEvent::Notify))),
             timer: register(Rc::new(move || dispatch(id, WindowEvent::Timer))),
         };
         EDITORS.with_borrow_mut(|list| {
@@ -251,10 +237,6 @@ impl EditorWindow {
         resized(id);
         titled::show(mtm, &ns);
         Ok(EditorRef(id))
-    }
-
-    pub fn notifier(&self) -> EditorNotifier {
-        EditorNotifier(self.notify)
     }
 
     /// The content's size in physical px.
@@ -310,7 +292,6 @@ impl EditorWindow {
 
 impl Drop for EditorWindow {
     fn drop(&mut self) {
-        unregister(self.notify);
         unregister(self.timer);
     }
 }
@@ -445,7 +426,7 @@ fn start_drag(id: isize, flags: &Flags, path: &Path, image: Option<&DragImage>) 
 
 /// Window `id`'s drag is over: its handler is told, then where the pointer is now, which the
 /// drag kept from it.
-pub(super) fn drag_ended(id: isize, result: Result<(), Error>) {
+pub(super) fn drag_ended(id: isize, result: Result<(bool, String), Error>) {
     let Some((ns, view, flags)) = EDITORS.with_borrow(|list| {
         let e = list.iter().find(|e| e.parts.id == id)?;
         Some((e.parts.ns.clone(), e.parts.view.clone(), e.flags.clone()))

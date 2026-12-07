@@ -10,14 +10,20 @@ use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IDataObject};
-use windows::Win32::System::Ole::{DROPEFFECT_COPY, IDropSource, OleInitialize};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL,
+};
+use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Ole::{
+    DROPEFFECT_COPY, DROPEFFECT_NONE, IDropSource, OleInitialize, ReleaseStgMedium,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON;
 use windows::Win32::UI::Shell::{
-    BHID_DataObject, CLSID_DragDropHelper, IDragSourceHelper, IShellItem,
-    SHCreateItemFromParsingName, SHDRAGIMAGE, SHDoDragDrop,
+    BHID_DataObject, CFSTR_PERFORMEDDROPEFFECT, CLSID_DragDropHelper, IDataObjectAsyncCapability,
+    IDragSourceHelper, IShellItem, SHCreateItemFromParsingName, SHDRAGIMAGE, SHDoDragDrop,
 };
-use windows::core::HSTRING;
+use windows::core::{HSTRING, Interface};
 
 use super::editor::pressed;
 
@@ -74,16 +80,16 @@ thread_local! {
 }
 
 /// Drags the file at `path` out of `hwnd` until it is dropped or dropped off, with `image` under
-/// the cursor. Call it while the left button is down; it returns once the drag is over. The
-/// file is copied, never moved: the original stays where it is.
+/// the cursor; true when a target took it, with what told so, for the log. Call it while the left button is down; it returns
+/// once the drag is over. The file is copied, never moved: the original stays where it is.
 pub(super) fn drag_file(
     hwnd: HWND,
     path: &Path,
     image: Option<&DragImage>,
-) -> windows::core::Result<()> {
+) -> windows::core::Result<(bool, String)> {
     // Released before the drag got its turn: a drag would drop at once, on this window.
     if !pressed(VK_LBUTTON) {
-        return Ok(());
+        return Ok((false, "released before the drag".into()));
     }
     // Once per thread, kept: a drop target may still read the data object after the drag.
     if !OLE.get() {
@@ -96,8 +102,57 @@ pub(super) fn drag_file(
         // No image is no reason to give up the drag: the shell shows the file's icon instead.
         let _ = set_image(&data, image);
     }
-    unsafe { SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, DROPEFFECT_COPY)? };
-    Ok(())
+    let effect = unsafe { SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, DROPEFFECT_COPY)? };
+    // Explorer copies onto the desktop or a folder on a thread of its own, and then the drag
+    // itself reports no effect: the copy under way, or the effect the target wrote into the data
+    // object, tells that it took the file.
+    let (copying, performed) = (copying(&data), performed(&data));
+    let dropped = effect != DROPEFFECT_NONE || copying || performed;
+    let how = format!(
+        "effect {}, copying {copying}, performed {performed}",
+        effect.0
+    );
+    Ok((dropped, how))
+}
+
+/// The drop target goes on reading the data object after the drag, on a thread of its own.
+fn copying(data: &IDataObject) -> bool {
+    data.cast::<IDataObjectAsyncCapability>()
+        .and_then(|a| unsafe { a.InOperation() })
+        .is_ok_and(|b| b.as_bool())
+}
+
+/// The drop target wrote a performed effect other than none into the data object.
+fn performed(data: &IDataObject) -> bool {
+    let format = unsafe { RegisterClipboardFormatW(CFSTR_PERFORMEDDROPEFFECT) };
+    let Ok(cf) = u16::try_from(format) else {
+        return false;
+    };
+    let request = FORMATETC {
+        cfFormat: cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    let Ok(mut medium) = (unsafe { data.GetData(&request) }) else {
+        return false;
+    };
+    let mut effect = DROPEFFECT_NONE.0;
+    unsafe {
+        if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            let h = medium.u.hGlobal;
+            let p = GlobalLock(h).cast::<u32>();
+            if !p.is_null() {
+                if GlobalSize(h) >= size_of::<u32>() {
+                    effect = p.read_unaligned();
+                }
+                let _ = GlobalUnlock(h);
+            }
+        }
+        ReleaseStgMedium(&mut medium);
+    }
+    effect != DROPEFFECT_NONE.0
 }
 
 fn set_image(data: &IDataObject, image: &DragImage) -> windows::core::Result<()> {

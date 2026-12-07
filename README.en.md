@@ -133,10 +133,10 @@ opens the editor.
 | `A` `L` `R` `O` `N` | Arrow, line, rectangle, ellipse, counter; `N` again switches 1, 2, 3 and A, B, C |
 | `V` | Select: move, resize with the handles, `Del` to delete |
 | `Ctrl+Z`, `Ctrl+Shift+Z` | Undo, redo (also `Ctrl+Y` on Windows) |
-| `Ctrl+C` | Copy the result |
-| `Ctrl+S` | Save over the same file and copy |
+| `Ctrl+C` | Copy the result and close; the edits go into the shot's file |
+| `Ctrl+S` | Save over the same file, copy and close |
 | `Enter` | Save and close |
-| `Esc` | Close; with unsaved edits, Shot asks first |
+| `Esc` | Close; Shot saves unsaved edits on its own, as `Ctrl+S` does |
 | `Ctrl` + wheel, `Ctrl+0`, `Ctrl+1` | Zoom, fit, 100% |
 
 Drag the **Перетащить** (Drag) button in the bottom left corner like a file: drop it on a folder
