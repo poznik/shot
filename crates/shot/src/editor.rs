@@ -11,7 +11,7 @@ use shot_core::draw::{IntSize, Pixmap, thumbnail};
 use shot_core::editor::{EDGE, Editor, Input, NO_CLIPBOARD, Open, Request, view};
 use shot_core::geom::{Point, Rect};
 use shot_core::image::{BgrxView, Decoded, decode_png};
-use shot_core::naming::{LocalTime, capture_file_name, replace_png, save_captures};
+use shot_core::naming::{LocalTime, capture_file_name, replace_bytes, replace_png, save_captures};
 use shot_core::preview::failure_reason;
 use shot_core::settings::Destination;
 use shot_platform::sys::{self, Clipboard, EditorHandler, EditorRef, EditorWindow, WindowEvent};
@@ -20,7 +20,7 @@ use crate::app::{BASE_DPI, OS, ms};
 use crate::log::log;
 
 /// The longest side of what a drag out of the window shows, logical px.
-const DRAG_IMAGE: f32 = 192.0;
+pub(crate) const DRAG_IMAGE: f32 = 192.0;
 /// How long a copy written for a drag is kept: the app it was dropped into may read it late.
 const DRAG_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -371,9 +371,8 @@ fn save(
     Ok(())
 }
 
-/// Writes `image` for a drag out of the window as `name` in the system's temporary folder,
-/// dropping the copies of earlier drags that are past keeping; returns the file.
-fn write_for_drag(image: &Pixmap, name: &str, dpi: f32) -> io::Result<PathBuf> {
+/// Returns the temporary drag-out path for `name`, pruning older temporary drag files.
+fn drag_temp_path(name: &str) -> io::Result<PathBuf> {
     let dir = std::env::temp_dir().join("Shot");
     std::fs::create_dir_all(&dir)?;
     for entry in std::fs::read_dir(&dir)?.flatten() {
@@ -383,13 +382,27 @@ fn write_for_drag(image: &Pixmap, name: &str, dpi: f32) -> io::Result<PathBuf> {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-    let path = dir.join(name);
+    Ok(dir.join(name))
+}
+
+/// Writes `image` for a drag out of the window as `name` in the system's temporary folder,
+/// dropping the copies of earlier drags that are past keeping; returns the file.
+fn write_for_drag(image: &Pixmap, name: &str, dpi: f32) -> io::Result<PathBuf> {
+    let path = drag_temp_path(name)?;
     replace_png(&path, view_of(image), dpi)?;
     Ok(path)
 }
 
+/// Writes pre-encoded PNG `bytes` for a drag out of the window as `name` in the system's
+/// temporary folder, dropping older temporary copies; returns the file.
+pub(crate) fn write_bytes_for_drag(png: &[u8], name: &str) -> io::Result<PathBuf> {
+    let path = drag_temp_path(name)?;
+    replace_bytes(&path, png)?;
+    Ok(path)
+}
+
 /// A result of the editor as the clipboard and PNG take it: opaque BGRA rows.
-fn view_of(image: &Pixmap) -> BgrxView<'_> {
+pub(crate) fn view_of(image: &Pixmap) -> BgrxView<'_> {
     BgrxView {
         width: image.width(),
         height: image.height(),

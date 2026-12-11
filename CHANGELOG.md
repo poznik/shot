@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.0
+
+- Preview: drag a capture straight out of the preview card into a folder, onto the desktop or
+  into a chat — the file is copied there and the card closes without opening the editor.
+- Windows: fixed a crash after dragging a capture out of the editor.
+
 ## 2.2.0
 
 - Editor: every action closes the window once it is done: copy, save, close, and a drag of the

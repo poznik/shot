@@ -418,8 +418,8 @@ fn start_drag(id: isize, flags: &Flags, path: &Path, image: Option<&DragImage>) 
         );
     };
     flags.dragging.set(true);
-    if let Err(e) = drag::drag_file(id, &view, &event, path, image) {
-        drag::abandon(id);
+    if let Err(e) = drag::drag_file(drag::Owner::Editor(id), &view, &event, path, image) {
+        drag::abandon(drag::Owner::Editor(id));
         drag_ended(id, Err(e));
     }
 }
@@ -435,6 +435,9 @@ pub(super) fn drag_ended(id: isize, result: Result<(bool, String), Error>) {
     };
     flags.dragging.set(false);
     dispatch(id, WindowEvent::DragEnded(result));
+    if !EditorRef(id).is_open() {
+        return;
+    }
     let p = view.convertPoint_fromView(ns.mouseLocationOutsideOfEventStream(), None);
     let bounds = view.bounds();
     let inside =
@@ -496,7 +499,7 @@ pub(crate) fn intercept(event: &NSEvent) -> Intercepted {
                 return Intercepted::Pass;
             }
             // A press while the drag still runs: AppKit never said it ended.
-            NSEventType::LeftMouseDown if drag::abandon(id) => {
+            NSEventType::LeftMouseDown if drag::abandon(drag::Owner::Editor(id)) => {
                 drag_ended(id, Err(Error::new("the drag did not end")));
             }
             _ => {}

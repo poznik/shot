@@ -146,6 +146,7 @@ struct Flags {
     dark: Cell<bool>,
     follow_system: Cell<bool>,
     closing: Cell<bool>,
+    destroyed: Cell<bool>,
     /// The file to drag once the handler returns, and what the drag shows.
     drag: RefCell<Option<(PathBuf, Option<DragImage>)>>,
 }
@@ -260,6 +261,7 @@ impl EditorWindow {
             dark: Cell::new(dark),
             follow_system: Cell::new(follow_system),
             closing: Cell::new(false),
+            destroyed: Cell::new(false),
             drag: RefCell::new(None),
         });
         let mut window = EditorWindow {
@@ -276,7 +278,7 @@ impl EditorWindow {
         }));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, host as isize);
-            resized(hwnd, host);
+            resized(hwnd);
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
             let _ = SetForegroundWindow(hwnd);
         }
@@ -498,10 +500,18 @@ pub(super) fn at(lp: LPARAM) -> (f32, f32) {
     (lp.0 as i16 as f32, (lp.0 >> 16) as i16 as f32)
 }
 
+unsafe fn host_of(hwnd: HWND) -> Option<*mut Host> {
+    let host = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Host;
+    (!host.is_null()).then_some(host)
+}
+
 /// Runs the handler for `event`, and for what arrived meanwhile; then closes the window if the
 /// handler asked to.
-unsafe fn dispatch(hwnd: HWND, host: *mut Host, event: WindowEvent) {
+unsafe fn dispatch(hwnd: HWND, event: WindowEvent) {
     unsafe {
+        let Some(host) = host_of(hwnd) else {
+            return;
+        };
         let flags = (*addr_of!((*host).flags)).clone();
         if flags.busy.get() {
             flags.pending.borrow_mut().push_back(event);
@@ -522,32 +532,35 @@ unsafe fn dispatch(hwnd: HWND, host: *mut Host, event: WindowEvent) {
             return;
         }
         if flags.resize.take() {
-            resized(hwnd, host);
+            resized(hwnd);
+            if flags.destroyed.get() {
+                return;
+            }
         }
         if flags.repaint.take() {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         let drag = flags.drag.borrow_mut().take();
         if let Some((path, image)) = drag {
-            drag_file(hwnd, host, &flags, &path, image.as_ref());
+            drag_file(hwnd, &flags, &path, image.as_ref());
         }
     }
 }
 
 /// Runs the drag the handler asked for, then tells it where the pointer is now.
-unsafe fn drag_file(
-    hwnd: HWND,
-    host: *mut Host,
-    flags: &Flags,
-    path: &Path,
-    image: Option<&DragImage>,
-) {
+unsafe fn drag_file(hwnd: HWND, flags: &Flags, path: &Path, image: Option<&DragImage>) {
     unsafe {
         // The drag takes the mouse from here: that is not a lost press.
         flags.captured.set(false);
         let _ = ReleaseCapture();
         let result = drag::drag_file(hwnd, path, image);
-        dispatch(hwnd, host, WindowEvent::DragEnded(result));
+        if flags.destroyed.get() {
+            return;
+        }
+        dispatch(hwnd, WindowEvent::DragEnded(result));
+        if flags.destroyed.get() {
+            return;
+        }
         // The drag loop ate the mouse's messages, and with them the hover's tracking.
         flags.tracking.set(false);
         let mut p = POINT::default();
@@ -560,14 +573,17 @@ unsafe fn drag_file(
             let lp = (p.x as u16 as isize) | ((p.y as u16 as isize) << 16);
             let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), LPARAM(lp));
         } else {
-            dispatch(hwnd, host, WindowEvent::Input(Input::Leave));
+            dispatch(hwnd, WindowEvent::Input(Input::Leave));
         }
     }
 }
 
 /// The client area may have a new size or scale: a new back buffer, and the handler is told.
-unsafe fn resized(hwnd: HWND, host: *mut Host) {
+unsafe fn resized(hwnd: HWND) {
     unsafe {
+        let Some(host) = host_of(hwnd) else {
+            return;
+        };
         let flags = (*addr_of!((*host).flags)).clone();
         if flags.busy.get() {
             flags.resize.set(true);
@@ -587,7 +603,6 @@ unsafe fn resized(hwnd: HWND, host: *mut Host) {
         window.back = Bitmap::new(Rect::new(0, 0, w, h)).ok();
         dispatch(
             hwnd,
-            host,
             WindowEvent::Input(Input::Resize {
                 width: w as u32,
                 height: h as u32,
@@ -620,12 +635,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             return LRESULT(0);
         }
-        let host = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Host;
-        if host.is_null() {
+        let Some(host) = host_of(hwnd) else {
             return DefWindowProcW(hwnd, msg, wp, lp);
-        }
+        };
         let flags = (*addr_of!((*host).flags)).clone();
-        let send = |input: Input| dispatch(hwnd, host, WindowEvent::Input(input));
+        let send = |input: Input| dispatch(hwnd, WindowEvent::Input(input));
         let shift = || pressed(VK_SHIFT);
         match msg {
             WM_ERASEBKGND => LRESULT(1),
@@ -639,7 +653,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_SIZE => {
                 if wp.0 as u32 != SIZE_MINIMIZED {
-                    resized(hwnd, host);
+                    resized(hwnd);
                 }
                 LRESULT(0)
             }
@@ -656,7 +670,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 // The same size at another scale sends no `WM_SIZE`.
-                resized(hwnd, host);
+                resized(hwnd);
                 LRESULT(0)
             }
             WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
@@ -775,7 +789,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_TIMER if wp.0 == TIMER_ID => {
                 let _ = KillTimer(Some(hwnd), TIMER_ID);
-                dispatch(hwnd, host, WindowEvent::Timer);
+                dispatch(hwnd, WindowEvent::Timer);
                 LRESULT(0)
             }
             WM_EDITOR_THEME => {
@@ -800,6 +814,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_NCDESTROY => {
+                flags.destroyed.set(true);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(host));
                 DefWindowProcW(hwnd, msg, wp, lp)
@@ -834,5 +849,38 @@ mod tests {
         assert_eq!(key(VK_NUMPAD0, 0x52), Some(Key::Char('0')));
         assert_eq!(key(VK_DELETE, 0x53 | 0x100), Some(Key::Delete));
         assert_eq!(key(VIRTUAL_KEY(0xBD), 0x0C), None);
+    }
+
+    #[test]
+    fn closing_on_drag_end_leaves_no_dangling_host() {
+        struct CloseOnDrop;
+        impl EditorHandler for CloseOnDrop {
+            fn event(&mut self, window: &mut EditorWindow, event: WindowEvent) {
+                if matches!(event, WindowEvent::DragEnded(Ok((true, _)))) {
+                    window.close();
+                }
+            }
+        }
+        let editor = EditorWindow::open(
+            "test",
+            Rect::new(-32000, -32000, 960, 600),
+            1.0,
+            false,
+            false,
+            Box::new(CloseOnDrop),
+        )
+        .unwrap();
+        let hwnd = editor.hwnd();
+        let flags = unsafe { (*addr_of!((*host_of(hwnd).unwrap()).flags)).clone() };
+        assert!(!flags.destroyed.get());
+        unsafe {
+            dispatch(hwnd, WindowEvent::DragEnded(Ok((true, "test".into()))));
+        }
+        assert!(!editor.is_open());
+        assert!(flags.destroyed.get());
+        // Must be a no-op rather than dereferencing freed `host` (regression for 0xc0000374).
+        unsafe {
+            dispatch(hwnd, WindowEvent::Input(Input::Leave));
+        }
     }
 }

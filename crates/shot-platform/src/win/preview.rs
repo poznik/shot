@@ -6,22 +6,29 @@
 //! The app reads the mouse, the timer and the save notices from their messages with
 //! [`PreviewWindows::event`]; the timer runs only while cards are on screen.
 
+use std::path::Path;
 use std::time::Duration;
 
 use shot_core::geom::{Point, Rect};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, TRUE, WPARAM};
+use shot_core::image::BgrxView;
+use windows::Win32::Foundation::{
+    COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, TRUE, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
+use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, PtInRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, EndDeferWindowPos,
-    HWND_MESSAGE, HWND_TOPMOST, IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW,
-    RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ULW_ALPHA,
-    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_APP, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetCursorPos, GetWindowRect, HWND_MESSAGE, HWND_TOPMOST, IDC_HAND, KillTimer, LoadCursorW,
+    MA_NOACTIVATE, MSG, PostMessageW, RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowDisplayAffinity,
+    SetWindowPos, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_APP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 use windows::core::w;
 
@@ -36,9 +43,10 @@ const WM_PREVIEW_SPARE: u32 = WM_APP + 0x31;
 const TIMER_ID: usize = 1;
 /// windows-rs keeps it under `UI::Controls`, a feature Shot does not need otherwise.
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const MK_LBUTTON: usize = 0x0001;
 
 /// What happened to the cards. `slot` is the window pair from [`PreviewWindows::acquire`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum PreviewEvent {
     /// The cursor came onto the card.
     Enter(usize),
@@ -47,6 +55,18 @@ pub enum PreviewEvent {
     Click {
         slot: usize,
         at: Point,
+    },
+    /// The mouse moved past the drag threshold with the left button held from `from`, in the
+    /// card's own pixels.
+    Drag {
+        slot: usize,
+        from: Point,
+    },
+    /// The drag started by [`PreviewWindows::drag_file`] ended.
+    #[allow(dead_code)] // Emitted on macOS; Windows returns the result from `drag_file`.
+    DragEnded {
+        slot: usize,
+        result: windows::core::Result<(bool, String)>,
     },
     /// The time asked for with [`PreviewWindows::set_timer`] has come.
     Timer,
@@ -81,6 +101,14 @@ pub struct PreviewWindows {
     notice: HWND,
     /// Free pairs kept ready: making one takes ~7 ms, mostly in DWM.
     spares: usize,
+    press: Option<Press>,
+}
+
+#[derive(Clone, Copy)]
+struct Press {
+    slot: usize,
+    from: Point,
+    dragged: bool,
 }
 
 struct Pair {
@@ -125,6 +153,7 @@ impl PreviewWindows {
             pairs: Vec::new(),
             notice,
             spares: spares.max(1),
+            press: None,
         })
     }
 
@@ -165,6 +194,12 @@ impl PreviewWindows {
 
     /// Hides the pair and makes it free.
     pub fn release(&mut self, slot: usize) {
+        if self.press.is_some_and(|pr| pr.slot == slot) {
+            self.press = None;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         let Some(p) = self.pairs.get_mut(slot) else {
             return;
         };
@@ -255,6 +290,36 @@ impl PreviewWindows {
         }
     }
 
+    /// Drags the file at `path` out of the card in `slot`, with `image` under the cursor;
+    /// blocks until the drag finishes and returns its result.
+    pub fn drag_file(
+        &mut self,
+        slot: usize,
+        path: &Path,
+        image: Option<BgrxView>,
+    ) -> Option<windows::core::Result<(bool, String)>> {
+        self.press = None;
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        let hwnd = self.pairs.get(slot)?.card;
+        let drag_image = image.map(super::drag::DragImage::new);
+        let result = super::drag::drag_file(hwnd, path, drag_image.as_ref());
+        if let Some(p) = self.pairs.get_mut(slot) {
+            p.tracking = false;
+            if p.shown && cursor_over_hwnd(p.card) {
+                ensure_tracking(p);
+            }
+        }
+        Some(result)
+    }
+
+    pub fn cursor_over(&self, slot: usize) -> bool {
+        self.pairs
+            .get(slot)
+            .is_some_and(|p| p.shown && cursor_over_hwnd(p.card))
+    }
+
     /// The card event a message carries.
     pub fn event(&mut self, msg: &MSG) -> Option<PreviewEvent> {
         if msg.hwnd == self.notice {
@@ -278,30 +343,97 @@ impl PreviewWindows {
         let slot = self.pairs.iter().position(|p| p.card == msg.hwnd)?;
         let p = &mut self.pairs[slot];
         match msg.message {
-            WM_MOUSEMOVE if !p.tracking => {
-                p.tracking = true;
-                let mut track = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: p.card,
-                    dwHoverTime: 0,
-                };
-                let _ = unsafe { TrackMouseEvent(&mut track) };
-                Some(PreviewEvent::Enter(slot))
+            WM_LBUTTONDOWN => {
+                let at = point_of(msg.lParam);
+                unsafe { SetCapture(p.card) };
+                let entered = ensure_tracking(p);
+                self.press = Some(Press {
+                    slot,
+                    from: at,
+                    dragged: false,
+                });
+                Some(if entered {
+                    PreviewEvent::Enter(slot)
+                } else {
+                    PreviewEvent::Internal
+                })
+            }
+            WM_MOUSEMOVE => {
+                let entered = ensure_tracking(p);
+                if let Some(pr) = self
+                    .press
+                    .as_mut()
+                    .filter(|pr| pr.slot == slot && !pr.dragged)
+                {
+                    if msg.wParam.0 & MK_LBUTTON == 0 {
+                        self.press = None;
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                    } else {
+                        let at = point_of(msg.lParam);
+                        let dist = (at.x - pr.from.x).abs().max((at.y - pr.from.y).abs());
+                        if dist >= super::system::drag_threshold() {
+                            pr.dragged = true;
+                            return Some(PreviewEvent::Drag {
+                                slot,
+                                from: pr.from,
+                            });
+                        }
+                    }
+                }
+                entered.then_some(PreviewEvent::Enter(slot))
             }
             WM_MOUSELEAVE => {
                 p.tracking = false;
                 Some(PreviewEvent::Leave(slot))
             }
             WM_LBUTTONUP => {
-                let (x, y) = (msg.lParam.0 as i16, (msg.lParam.0 >> 16) as i16);
-                Some(PreviewEvent::Click {
-                    slot,
-                    at: Point::new(x as i32, y as i32),
-                })
+                let at = point_of(msg.lParam);
+                let press = self.press.take();
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if matches!(press, Some(pr) if pr.slot == slot && !pr.dragged) {
+                    Some(PreviewEvent::Click { slot, at })
+                } else if p.tracking && !cursor_over_hwnd(p.card) {
+                    p.tracking = false;
+                    Some(PreviewEvent::Leave(slot))
+                } else {
+                    Some(PreviewEvent::Internal)
+                }
             }
             _ => None,
         }
+    }
+}
+
+fn point_of(lp: LPARAM) -> Point {
+    Point::new(lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32)
+}
+
+fn ensure_tracking(p: &mut Pair) -> bool {
+    if p.tracking {
+        return false;
+    }
+    p.tracking = true;
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: p.card,
+        dwHoverTime: 0,
+    };
+    let _ = unsafe { TrackMouseEvent(&mut track) };
+    true
+}
+
+fn cursor_over_hwnd(hwnd: HWND) -> bool {
+    let mut p = POINT::default();
+    let mut r = RECT::default();
+    unsafe {
+        GetCursorPos(&mut p).is_ok()
+            && GetWindowRect(hwnd, &mut r).is_ok()
+            && PtInRect(&r, p).as_bool()
     }
 }
 

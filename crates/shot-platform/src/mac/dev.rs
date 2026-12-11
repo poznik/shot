@@ -129,7 +129,11 @@ fn parse(command: &str) -> Option<(&'static str, Event)> {
             card(words.next()?, NSEventType::MouseEntered)?,
         ),
         "card-leave" => ("card-leave", card(words.next()?, NSEventType::MouseExited)?),
-        "card-click" => ("card-click", card(words.next()?, NSEventType::LeftMouseUp)?),
+        "card-click" => {
+            let slot = words.next()?;
+            card(slot, NSEventType::LeftMouseDown)?;
+            ("card-click", card(slot, NSEventType::LeftMouseUp)?)
+        }
         "editor-down" => (
             "editor-down",
             editor_mouse(NSEventType::LeftMouseDown, at()?)?,
@@ -217,7 +221,7 @@ fn card(slot: &str, kind: NSEventType) -> Option<Event> {
     let size = window.frame().size;
     let at = NSPoint::new(size.width / 2.0, size.height / 2.0);
     let flags = NSEventModifierFlags(0);
-    let event = if kind == NSEventType::LeftMouseUp {
+    let event = if matches!(kind, NSEventType::LeftMouseDown | NSEventType::LeftMouseUp) {
         NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
             kind, at, flags, 0.0, number, None, 0, 1, 0.0,
         )

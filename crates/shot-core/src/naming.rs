@@ -1,7 +1,7 @@
 //! File names of saved captures and writing them (SPEC §3.4).
 
 use std::fs::File;
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::image::{BgrxView, Compression, encode_png};
@@ -80,6 +80,11 @@ pub fn replace_png(path: &Path, image: BgrxView, dpi: f32) -> io::Result<()> {
     })
 }
 
+/// Writes `bytes` over the file at `path` via a temporary file next to it.
+pub fn replace_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_file(path, |out| out.write_all(bytes))
+}
+
 fn replace_file(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
@@ -111,8 +116,6 @@ fn clone_error(e: &io::Error) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-
     use super::*;
 
     const T: LocalTime = LocalTime {
@@ -169,6 +172,21 @@ mod tests {
             crate::image::decode_png(std::io::BufReader::new(File::open(&path).unwrap())).unwrap();
         assert_eq!(decoded.data, [10, 20, 30, 255, 40, 50, 60, 255]);
         assert!((decoded.dpi.unwrap() - 120.0).abs() < 0.1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replace_bytes_creates_and_replaces_without_temp_files() {
+        let dir = std::env::temp_dir().join(format!("shot-replace-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Shot.png");
+
+        replace_bytes(&path, b"first").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        replace_bytes(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }

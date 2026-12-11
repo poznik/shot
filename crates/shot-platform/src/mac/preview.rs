@@ -8,12 +8,13 @@
 //! a deadline of the pump, set only while cards are on screen.
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, msg_send};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, Message, msg_send};
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSCursor, NSEvent, NSEventType, NSPanel, NSStatusWindowLevel,
     NSTrackingArea, NSTrackingAreaOptions, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
@@ -22,14 +23,16 @@ use objc2_app_kit::{
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::CATransaction;
 use shot_core::geom::{Point, Rect};
+use shot_core::image::BgrxView;
 
+use super::drag::{self, DragImage, Owner};
 use super::monitors::{Screen, screens};
 use super::overlay::contents_changed;
 use super::pump::{Event, Intercepted, post, push, register, set_timer};
 use super::{Bitmap, Error, capture};
 
 /// What happened to the cards. `slot` is the window pair from [`PreviewWindows::acquire`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum PreviewEvent {
     /// The cursor came onto the card.
     Enter(usize),
@@ -38,6 +41,17 @@ pub enum PreviewEvent {
     Click {
         slot: usize,
         at: Point,
+    },
+    /// The mouse moved past the drag threshold with the left button held from `from`, in the
+    /// card's own pixels.
+    Drag {
+        slot: usize,
+        from: Point,
+    },
+    /// The drag started by [`PreviewWindows::drag_file`] ended.
+    DragEnded {
+        slot: usize,
+        result: Result<(bool, String), Error>,
     },
     /// The time asked for with [`PreviewWindows::set_timer`] has come.
     Timer,
@@ -65,9 +79,18 @@ impl Notifier {
     }
 }
 
+#[derive(Default)]
+struct Mouse {
+    press: Option<(usize, Point)>,
+    dragged: bool,
+    dragging: Option<usize>,
+    event: Option<Retained<NSEvent>>,
+}
+
 thread_local! {
     /// The window number of each slot's card and the scale of its pixels, for [`intercept`].
     static CARDS: RefCell<Vec<(isize, f64)>> = const { RefCell::new(Vec::new()) };
+    static MOUSE: RefCell<Mouse> = RefCell::new(Mouse::default());
 }
 
 pub struct PreviewWindows {
@@ -138,6 +161,16 @@ impl PreviewWindows {
 
     /// Hides the pair, lets its pixels go and makes it free.
     pub fn release(&mut self, slot: usize) {
+        MOUSE.with_borrow_mut(|m| {
+            if m.press.is_some_and(|(s, _)| s == slot) {
+                m.press = None;
+                m.dragged = false;
+            }
+            if m.dragging == Some(slot) {
+                drag::abandon(Owner::Preview(slot));
+                m.dragging = None;
+            }
+        });
         let mut pairs = self.pairs.borrow_mut();
         let Some(p) = pairs.list.get_mut(slot) else {
             return;
@@ -212,6 +245,68 @@ impl PreviewWindows {
     pub fn set_timer(&self, after: Option<Duration>) {
         set_timer(self.timer, after.map(|d| Instant::now() + d));
     }
+
+    /// Starts dragging the file at `path` out of the card in `slot`; AppKit ends it via
+    /// [`PreviewEvent::DragEnded`]. Returns `Some(Err(...))` only when starting failed immediately.
+    pub fn drag_file(
+        &mut self,
+        slot: usize,
+        path: &Path,
+        image: Option<BgrxView>,
+    ) -> Option<Result<(bool, String), Error>> {
+        let (view, scale) = {
+            let pairs = self.pairs.borrow();
+            let p = pairs.list.get(slot)?;
+            let view = p.card.contentView()?;
+            let scale = p.screen.map_or(1.0, |s| s.monitor.scale);
+            (view, scale)
+        };
+        let event = MOUSE.with_borrow_mut(|m| {
+            m.press = None;
+            m.dragged = false;
+            m.event.take()
+        });
+        let Some(event) = event else {
+            return Some(Err(Error::new("no press to drag from")));
+        };
+        let image = image.and_then(|img| DragImage::new(img, scale));
+        MOUSE.with_borrow_mut(|m| m.dragging = Some(slot));
+        if let Err(e) = drag::drag_file(Owner::Preview(slot), &view, &event, path, image.as_ref()) {
+            drag::abandon(Owner::Preview(slot));
+            MOUSE.with_borrow_mut(|m| {
+                if m.dragging == Some(slot) {
+                    m.dragging = None;
+                }
+            });
+            return Some(Err(e));
+        }
+        None
+    }
+
+    pub fn cursor_over(&self, slot: usize) -> bool {
+        let pairs = self.pairs.borrow();
+        let Some(p) = pairs.list.get(slot) else {
+            return false;
+        };
+        if !p.shown {
+            return false;
+        }
+        let Some(view) = p.card.contentView() else {
+            return false;
+        };
+        let pt = view.convertPoint_fromView(p.card.mouseLocationOutsideOfEventStream(), None);
+        let bounds = view.bounds();
+        (0.0..bounds.size.width).contains(&pt.x) && (0.0..bounds.size.height).contains(&pt.y)
+    }
+}
+
+pub(super) fn drag_ended(slot: usize, result: Result<(bool, String), Error>) {
+    MOUSE.with_borrow_mut(|m| {
+        if m.dragging == Some(slot) {
+            m.dragging = None;
+        }
+    });
+    push(Event::Preview(PreviewEvent::DragEnded { slot, result }));
 }
 
 impl Pairs {
@@ -374,7 +469,32 @@ pub(crate) fn intercept(event: &NSEvent) -> Intercepted {
     let Some((slot, scale)) = found.filter(|_| number > 0) else {
         return Intercepted::Pass;
     };
-    let e = match event.r#type() {
+    let kind = event.r#type();
+    if MOUSE.with_borrow(|m| m.dragging == Some(slot)) {
+        match kind {
+            NSEventType::MouseMoved | NSEventType::LeftMouseDragged | NSEventType::LeftMouseUp => {
+                return Intercepted::Pass;
+            }
+            NSEventType::LeftMouseDown if drag::abandon(Owner::Preview(slot)) => {
+                MOUSE.with_borrow_mut(|m| m.dragging = None);
+                push(Event::Preview(PreviewEvent::DragEnded {
+                    slot,
+                    result: Err(Error::new("the drag did not end")),
+                }));
+            }
+            _ => {}
+        }
+    }
+    let at_px = || -> Option<Point> {
+        let window = MainThreadMarker::new().and_then(|mtm| event.window(mtm))?;
+        let p = event.locationInWindow();
+        let height = window.frame().size.height;
+        Some(Point::new(
+            (p.x * scale).floor() as i32,
+            ((height - p.y) * scale).floor() as i32,
+        ))
+    };
+    let e = match kind {
         NSEventType::MouseEntered => {
             NSCursor::pointingHandCursor().set();
             PreviewEvent::Enter(slot)
@@ -383,23 +503,57 @@ pub(crate) fn intercept(event: &NSEvent) -> Intercepted {
             NSCursor::arrowCursor().set();
             PreviewEvent::Leave(slot)
         }
-        NSEventType::LeftMouseUp => {
-            let Some(window) = MainThreadMarker::new().and_then(|mtm| event.window(mtm)) else {
+        NSEventType::LeftMouseDown => {
+            let Some(at) = at_px() else {
                 return Intercepted::Swallow;
             };
-            let p = event.locationInWindow();
-            let height = window.frame().size.height;
-            PreviewEvent::Click {
-                slot,
-                at: Point::new(
-                    (p.x * scale).floor() as i32,
-                    ((height - p.y) * scale).floor() as i32,
-                ),
+            MOUSE.with_borrow_mut(|m| {
+                m.press = Some((slot, at));
+                m.dragged = false;
+                m.event = Some(event.retain());
+            });
+            return Intercepted::Swallow;
+        }
+        NSEventType::LeftMouseDragged => {
+            let Some(at) = at_px() else {
+                return Intercepted::Swallow;
+            };
+            let drag = MOUSE.with_borrow_mut(|m| {
+                m.event = Some(event.retain());
+                let (s, from) = m.press?;
+                if s != slot || m.dragged {
+                    return None;
+                }
+                let dist = (at.x - from.x).abs().max((at.y - from.y).abs());
+                if dist >= super::system::drag_threshold() {
+                    m.dragged = true;
+                    Some(from)
+                } else {
+                    None
+                }
+            });
+            match drag {
+                Some(from) => PreviewEvent::Drag { slot, from },
+                None => return Intercepted::Swallow,
             }
         }
-        NSEventType::LeftMouseDown
-        | NSEventType::LeftMouseDragged
-        | NSEventType::RightMouseDown
+        NSEventType::LeftMouseUp => {
+            let Some(at) = at_px() else {
+                return Intercepted::Swallow;
+            };
+            let clicked = MOUSE.with_borrow_mut(|m| {
+                let was_dragged = m.dragged;
+                let press = m.press.take();
+                m.dragged = false;
+                matches!(press, Some((s, _)) if s == slot && !was_dragged)
+            });
+            if clicked {
+                PreviewEvent::Click { slot, at }
+            } else {
+                return Intercepted::Swallow;
+            }
+        }
+        NSEventType::RightMouseDown
         | NSEventType::RightMouseUp
         | NSEventType::RightMouseDragged
         | NSEventType::OtherMouseDown

@@ -19,9 +19,15 @@ use shot_core::image::{BgrxView, Compression, encode_png};
 
 use super::Error;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Owner {
+    Editor(isize),
+    Preview(usize),
+}
+
 thread_local! {
     /// The window whose drag runs: it hears when the drag ends.
-    static DRAGGING: Cell<Option<isize>> = const { Cell::new(None) };
+    static DRAGGING: Cell<Option<Owner>> = const { Cell::new(None) };
     static SOURCE: OnceCell<Retained<Source>> = const { OnceCell::new() };
 }
 
@@ -46,9 +52,13 @@ define_class!(
 
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
         fn ended(&self, _session: &NSDraggingSession, _at: NSPoint, operation: NSDragOperation) {
-            if let Some(id) = DRAGGING.take() {
+            if let Some(owner) = DRAGGING.take() {
                 let how = format!("operation {}", operation.0);
-                super::editor::drag_ended(id, Ok((operation != NSDragOperation::None, how)));
+                let result = Ok((operation != NSDragOperation::None, how));
+                match owner {
+                    Owner::Editor(id) => super::editor::drag_ended(id, result),
+                    Owner::Preview(slot) => super::preview::drag_ended(slot, result),
+                }
             }
         }
     }
@@ -81,11 +91,11 @@ impl DragImage {
     }
 }
 
-/// Starts dragging the file at `path` out of `view`, the content of window `id`, with `image`
+/// Starts dragging the file at `path` out of `view`, the content of `owner`, with `image`
 /// under the cursor; `event` is the press or the drag that starts it. AppKit runs the drag from
-/// the event loop; the window hears of its end through [`super::editor::drag_ended`].
+/// the event loop; the owner hears of its end through `drag_ended`.
 pub(super) fn drag_file(
-    id: isize,
+    owner: Owner,
     view: &NSView,
     event: &NSEvent,
     path: &Path,
@@ -117,7 +127,7 @@ pub(super) fn drag_file(
         s.get_or_init(|| unsafe { msg_send![Source::alloc(mtm), init] })
             .clone()
     });
-    DRAGGING.set(Some(id));
+    DRAGGING.set(Some(owner));
     view.beginDraggingSessionWithItems_event_source(
         &NSArray::from_slice(&[&*item]),
         event,
@@ -126,9 +136,9 @@ pub(super) fn drag_file(
     Ok(())
 }
 
-/// Window `id`'s drag, if one runs, is over without a word from AppKit: a new press came.
-pub(super) fn abandon(id: isize) -> bool {
-    if DRAGGING.get() == Some(id) {
+/// `owner`'s drag, if one runs, is over without a word from AppKit: a new press came.
+pub(super) fn abandon(owner: Owner) -> bool {
+    if DRAGGING.get() == Some(owner) {
         DRAGGING.set(None);
         true
     } else {
