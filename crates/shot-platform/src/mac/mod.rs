@@ -15,6 +15,7 @@ mod form;
 mod hotkey;
 mod instance;
 mod monitors;
+mod ocr;
 mod overlay;
 mod permission;
 mod preview;
@@ -27,6 +28,7 @@ mod window_list;
 
 use std::fmt;
 
+pub use crate::ocr::RecognitionError;
 pub use alloc::Allocator;
 pub use autostart::{autostart, set_autostart};
 pub use capture::{Bitmap, capture_rects};
@@ -37,6 +39,7 @@ pub use form::{FormEvent, FormHandler, FormRef, FormWindow};
 pub use hotkey::{code_of, key_of, register_hotkey, unregister_hotkey};
 pub use instance::{InstanceLock, claim_instance};
 pub use monitors::{Monitor, cursor_pos, monitors};
+pub use ocr::recognize;
 pub use overlay::{OverlayWindows, wait_for_compose};
 pub use permission::{ask_screen_permission, screen_permission};
 pub use preview::{Notifier, PreviewEvent, PreviewWindows, Sprite};

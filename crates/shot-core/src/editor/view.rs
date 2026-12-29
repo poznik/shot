@@ -3,7 +3,7 @@
 
 use tiny_skia::Transform;
 
-use super::objects::Pt;
+use super::{chrome::Toolbar, objects::Pt};
 use crate::geom::Rect;
 
 /// The zoom steps of `Ctrl` + wheel; 1.0 is one image pixel per physical screen pixel.
@@ -44,6 +44,8 @@ fn fit_zoom(image: (u32, u32), room: (f32, f32)) -> f32 {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
+    /// Origin within the original capture. Object coordinates always use that capture.
+    offset: Pt,
     image: (u32, u32),
     window: (u32, u32),
     scale: f32,
@@ -57,6 +59,7 @@ pub struct View {
 impl View {
     pub fn new(image: (u32, u32), window: (u32, u32), scale: f32) -> Self {
         let mut view = Self {
+            offset: Pt::default(),
             image,
             window,
             scale,
@@ -72,6 +75,21 @@ impl View {
         self.window
     }
 
+    pub(super) fn crop(&self) -> Rect {
+        Rect::new(
+            self.offset.x as i32,
+            self.offset.y as i32,
+            self.image.0 as i32,
+            self.image.1 as i32,
+        )
+    }
+
+    pub(super) fn set_crop(&mut self, crop: Rect) {
+        self.offset = Pt::new(crop.x as f32, crop.y as f32);
+        self.image = (crop.width as u32, crop.height as u32);
+        self.fit();
+    }
+
     pub fn scale(&self) -> f32 {
         self.scale
     }
@@ -83,9 +101,10 @@ impl View {
     /// The image area: left, top, right, bottom in window px.
     fn area(&self) -> (f32, f32, f32, f32) {
         let s = self.scale;
+        let toolbar = Toolbar::at(self.window, s);
         (
             SIDE * s,
-            TOP * s,
+            (TOP * s).max(toolbar.rect.bottom() as f32 + 12.0 * s),
             self.window.0 as f32 - SIDE * s,
             self.window.1 as f32 - BOTTOM * s,
         )
@@ -126,28 +145,32 @@ impl View {
     /// Image px to the px of a canvas whose top-left corner is at window px `at`.
     pub fn transform(&self, at: (i32, i32)) -> Transform {
         let r = self.shown();
+        let sx = r.width as f32 / self.image.0 as f32;
+        let sy = r.height as f32 / self.image.1 as f32;
         Transform::from_row(
-            r.width as f32 / self.image.0 as f32,
+            sx,
             0.0,
             0.0,
-            r.height as f32 / self.image.1 as f32,
-            (r.x - at.0) as f32,
-            (r.y - at.1) as f32,
+            sy,
+            (r.x - at.0) as f32 - self.offset.x * sx,
+            (r.y - at.1) as f32 - self.offset.y * sy,
         )
     }
 
     /// The image point under window px (`x`, `y`), not clamped to the image.
     pub fn to_image(&self, x: f32, y: f32) -> Pt {
         let r = self.shown();
-        Pt::new(
-            (x - r.x as f32) * self.image.0 as f32 / r.width as f32,
-            (y - r.y as f32) * self.image.1 as f32 / r.height as f32,
-        )
+        self.offset
+            + Pt::new(
+                (x - r.x as f32) * self.image.0 as f32 / r.width as f32,
+                (y - r.y as f32) * self.image.1 as f32 / r.height as f32,
+            )
     }
 
     /// Window px of image point `p`.
     pub fn to_window(&self, p: Pt) -> (f32, f32) {
         let r = self.shown();
+        let p = p - self.offset;
         (
             r.x as f32 + p.x * r.width as f32 / self.image.0 as f32,
             r.y as f32 + p.y * r.height as f32 / self.image.1 as f32,
@@ -161,7 +184,7 @@ impl View {
 
     /// Zooms to `zoom`, keeping the image point under (`x`, `y`) in place.
     pub fn zoom_at(&mut self, zoom: f32, x: f32, y: f32) {
-        let p = self.to_image(x, y);
+        let p = self.to_image(x, y) - self.offset;
         self.fit = false;
         self.zoom = zoom.clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]);
         self.origin = (x - p.x * self.zoom, y - p.y * self.zoom);

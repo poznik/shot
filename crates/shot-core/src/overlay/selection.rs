@@ -40,6 +40,16 @@ pub enum Event {
     Press(Point),
     /// Left button up.
     Release(Point),
+    /// When display scales differ, a desktop point can have a different pixel
+    /// coordinate in the starting display's space. Only the area uses that
+    /// projection; the crosshair and Space follow the actual cursor.
+    ProjectedDrag {
+        cursor: Point,
+        endpoint: Point,
+        released: bool,
+    },
+    /// Toggle a visual aid. Never affects the selection or the frozen pixels.
+    ToggleMagnifier,
     Space,
     /// `Esc` or the right button.
     Cancel,
@@ -63,6 +73,7 @@ enum Phase {
     Drag {
         from: Point,
         monitor: usize,
+        endpoint: Point,
     },
 }
 
@@ -125,58 +136,81 @@ impl Selection {
         matches!(self.phase, Phase::Drag { .. })
     }
 
+    pub(super) fn endpoint(&self) -> Point {
+        match self.phase {
+            Phase::Drag { endpoint, .. } => endpoint,
+            _ => self.hot,
+        }
+    }
+
     /// Applies one input. Returns what to capture once the choice is made.
     pub fn handle(&mut self, event: Event) -> Option<Outcome> {
         match event {
             Event::Move(p) => {
-                self.move_to(p);
+                self.move_to(p, p);
                 None
             }
             Event::Press(p) => {
-                self.move_to(p);
+                self.move_to(p, p);
                 if self.phase == Phase::Hover {
                     self.phase = Phase::Pressed { at: p };
                 }
                 None
             }
             Event::Release(p) => {
-                self.move_to(p);
-                match std::mem::replace(&mut self.phase, Phase::Hover) {
-                    Phase::Hover => None,
-                    Phase::Pressed { .. } | Phase::Drag { .. } => {
-                        Some(Outcome::Capture(self.target))
-                    }
-                }
+                self.move_to(p, p);
+                self.release()
             }
+            Event::ProjectedDrag {
+                cursor,
+                endpoint,
+                released,
+            } => {
+                self.move_to(cursor, endpoint);
+                if released { self.release() } else { None }
+            }
+            Event::ToggleMagnifier => None,
             Event::Space => Some(Outcome::AllMonitors),
             Event::Cancel => Some(Outcome::Cancel),
         }
     }
 
-    fn move_to(&mut self, p: Point) {
+    fn release(&mut self) -> Option<Outcome> {
+        match std::mem::replace(&mut self.phase, Phase::Hover) {
+            Phase::Hover => None,
+            Phase::Pressed { .. } | Phase::Drag { .. } => Some(Outcome::Capture(self.target)),
+        }
+    }
+
+    fn move_to(&mut self, p: Point, endpoint: Point) {
         self.hot = p;
         match self.phase {
             Phase::Hover => self.target = self.hover_target(p),
             // The target stays what was under the press point until the drag starts.
             Phase::Pressed { at } => {
                 let t = self.drag_threshold;
-                if (p.x - at.x).abs() > t || (p.y - at.y).abs() > t {
+                if (endpoint.x - at.x).abs() > t || (endpoint.y - at.y).abs() > t {
                     let monitor = self.monitor_at(at);
-                    self.phase = Phase::Drag { from: at, monitor };
-                    self.target = self.area(at, monitor);
+                    self.drag(at, monitor, endpoint);
                 }
             }
-            Phase::Drag { from, monitor } => self.target = self.area(from, monitor),
+            Phase::Drag { from, monitor, .. } => self.drag(from, monitor, endpoint),
         }
     }
 
-    fn area(&self, from: Point, monitor: usize) -> Target {
+    fn drag(&mut self, from: Point, monitor: usize, endpoint: Point) {
         let bounds = self.monitors[monitor].rect;
-        Target {
-            kind: TargetKind::Area,
-            rect: Rect::from_corners(bounds.clamp(from), bounds.clamp(self.hot)),
+        let endpoint = bounds.clamp(endpoint);
+        self.phase = Phase::Drag {
+            from,
             monitor,
-        }
+            endpoint,
+        };
+        self.target = Target {
+            kind: TargetKind::Area,
+            rect: Rect::from_corners(bounds.clamp(from), endpoint),
+            monitor,
+        };
     }
 
     fn hover_target(&self, p: Point) -> Target {

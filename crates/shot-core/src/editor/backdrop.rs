@@ -13,6 +13,7 @@ use crate::theme::{Palette, SHADOW_SM, stroke};
 /// The image prepared for the size it is shown at; where it is shown comes with each draw, so
 /// scrolling prepares nothing.
 pub struct Backdrop {
+    crop: Rect,
     /// The image scaled down to its size on screen, below 100%.
     scaled: Option<Pixmap>,
     edge: Edge,
@@ -57,22 +58,34 @@ impl Edge {
     }
 }
 
+/// Nearest-neighbor source pixel, shared with the crop and redaction tools.
+pub(super) fn sample(d: i32, len: i32, n: usize) -> usize {
+    (((d as f32 + 0.5) * n as f32 / len as f32) as usize).min(n - 1)
+}
+
 impl Backdrop {
     /// `size`: the image's size on screen.
+    #[cfg(test)]
     pub fn new(image: &Pixmap, size: (i32, i32), scale: f32, dark: bool) -> Self {
-        let smaller = size.0 < image.width() as i32 || size.1 < image.height() as i32;
+        Self::cropped(
+            image,
+            Rect::new(0, 0, image.width() as i32, image.height() as i32),
+            size,
+            scale,
+            dark,
+        )
+    }
+
+    pub fn cropped(image: &Pixmap, crop: Rect, size: (i32, i32), scale: f32, dark: bool) -> Self {
+        let smaller = size.0 < crop.width || size.1 < crop.height;
         let scaled = smaller
             .then(|| {
-                let view = BgrxView {
-                    width: image.width(),
-                    height: image.height(),
-                    stride: image.width() as usize * 4,
-                    data: image.data(),
-                };
+                let view = pixels(image).crop(crop);
                 draw::thumbnail(&view, size.0 as u32, size.1 as u32)
             })
             .flatten();
         Self {
+            crop,
             scaled,
             edge: Edge::new(size, scale, dark),
         }
@@ -84,30 +97,29 @@ impl Backdrop {
         let Some(clip) = shown.intersect(&region) else {
             return;
         };
-        let src = self.scaled.as_ref().unwrap_or(image);
-        let (sw, sh) = (src.width() as usize, src.height() as usize);
-        let data = src.data();
-        let stride = sw * 4;
+        let src = self
+            .scaled
+            .as_ref()
+            .map(pixels)
+            .unwrap_or_else(|| pixels(image).crop(self.crop));
+        let (sw, sh) = (src.width as usize, src.height as usize);
         let (x0, x1) = (clip.x - region.x, clip.right() - region.x);
         if (sw as i32, sh as i32) == (shown.width, shown.height) {
             let left = (clip.x - shown.x) as usize * 4;
             for y in clip.y..clip.bottom() {
-                let start = (y - shown.y) as usize * stride + left;
+                let row = src.row((y - shown.y) as u32);
                 dst.span(y - region.y, x0, x1)
-                    .copy_from_slice(&data[start..start + clip.width as usize * 4]);
+                    .copy_from_slice(&row[left..left + clip.width as usize * 4]);
             }
             return;
         }
         // Enlarged: nearest neighbour, so pixels stay sharp.
-        let pick = |d: i32, len: i32, n: usize| {
-            (((d as f32 + 0.5) * n as f32 / len as f32) as usize).min(n - 1)
-        };
         let xs: Vec<usize> = (clip.x..clip.right())
-            .map(|x| pick(x - shown.x, shown.width, sw))
+            .map(|x| sample(x - shown.x, shown.width, sw))
             .collect();
         let mut last = None;
         for y in clip.y..clip.bottom() {
-            let sy = pick(y - shown.y, shown.height, sh);
+            let sy = sample(y - shown.y, shown.height, sh);
             let dy = y - region.y;
             // A row the same as the one above is copied from it.
             if let Some((above, ly)) = last
@@ -116,7 +128,7 @@ impl Backdrop {
                 dst.copy_row(ly, dy, x0, x1);
                 continue;
             }
-            let row = data[sy * stride..(sy + 1) * stride].as_chunks::<4>().0;
+            let row = src.row(sy as u32).as_chunks::<4>().0;
             for (d, &sx) in dst
                 .span(dy, x0, x1)
                 .as_chunks_mut::<4>()
@@ -183,6 +195,15 @@ impl Backdrop {
                 canvas::fill(dst, local(r), palette.border_default);
             }
         }
+    }
+}
+
+fn pixels(image: &Pixmap) -> BgrxView<'_> {
+    BgrxView {
+        width: image.width(),
+        height: image.height(),
+        stride: image.width() as usize * 4,
+        data: image.data(),
     }
 }
 

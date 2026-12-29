@@ -4,7 +4,9 @@
 //! copy, save, drag the result out as a file, close.
 
 mod backdrop;
+mod caption;
 pub mod chrome;
+mod crop;
 pub mod history;
 pub mod objects;
 pub mod render;
@@ -14,11 +16,14 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::mem::{discriminant, take};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tiny_skia::Pixmap;
 
 use self::backdrop::Backdrop;
+use self::caption::Writing;
+pub use self::caption::{Caption, TextStyle};
 use self::chrome::{Button, Sprite, Toolbar, ToolbarState};
 use self::history::History;
 use self::objects::{Axis, Counting, Handle, Object, Pt, Shape, Width, constrain, next_counter};
@@ -55,6 +60,9 @@ pub enum Tool {
     Rect,
     Ellipse,
     Counter(Counting),
+    Text,
+    Redact,
+    Crop,
 }
 
 /// What the editor opens with.
@@ -78,6 +86,8 @@ pub struct Open {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Input {
+    /// A Unicode scalar from the active keyboard layout or a text paste, while typing.
+    Text(char),
     Move {
         x: f32,
         y: f32,
@@ -154,13 +164,20 @@ pub enum Key {
 pub const NO_CLIPBOARD: &str = "буфер обмена недоступен";
 
 /// What the platform has to do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
+    /// Binding Ctrl+C while selecting a substring. Keep the editor open.
+    CopyText(String),
+    /// The image has not changed but the user explicitly requested a file.
+    /// Verify the original still exists and matches before closing.
+    EnsureFileAndClose { copy: bool },
     /// Put [`Editor::result`] on the clipboard if `copy`, write it over the file (into a new one
     /// when there is none) if `file`, and close the window; call [`Editor::failed`] instead of
     /// closing when either fails.
     SaveAndClose { file: bool, copy: bool },
-    /// Close the window; sent only when there are no edits.
+    /// Write a new PNG without changing the original or the clipboard.
+    SaveCopyAndClose,
+    /// Close without writing. In a private session this discards unconfirmed edits.
     Close,
     /// Drag the result out of the window as a file, as from a file manager, while the mouse button
     /// is still down; send [`Input::DragEnded`] when the drag is over. A drag that does not start
@@ -184,38 +201,93 @@ pub enum Notice {
     Failed(&'static str),
     /// The drag-out button was clicked, not dragged.
     DragHint,
+    /// The button was released before the file for the drag was ready.
+    DragReady,
+    TextLimit,
+    FinishText,
 }
 
-/// The objects and the selection: what undo goes back to.
-#[derive(Clone, Debug, PartialEq)]
-struct Snapshot {
-    objects: Vec<Object>,
+/// All editor commands affect at most one object. Keep only the inverse
+/// operation and the previous selection, including an object's exact z-order.
+#[derive(Debug)]
+enum Edit {
+    Insert(Object),
+    Remove,
+    Replace(Object),
+    Crop(Rect),
+}
+
+#[derive(Debug)]
+struct Change {
+    index: usize,
+    edit: Edit,
     selected: Option<usize>,
 }
 
+impl Change {
+    fn apply(
+        self,
+        objects: &mut Vec<Object>,
+        selected: &mut Option<usize>,
+        view: &mut View,
+    ) -> Self {
+        let index = self.index;
+        let edit = match self.edit {
+            Edit::Crop(rect) => {
+                let previous = view.crop();
+                view.set_crop(rect);
+                Edit::Crop(previous)
+            }
+            Edit::Insert(o) => {
+                objects.insert(index, o);
+                Edit::Remove
+            }
+            Edit::Remove => Edit::Insert(objects.remove(index)),
+            Edit::Replace(o) => Edit::Replace(std::mem::replace(&mut objects[index], o)),
+        };
+        Self {
+            index,
+            edit,
+            selected: std::mem::replace(selected, self.selected),
+        }
+    }
+}
+
 /// What a press started.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum Drag {
     None,
+    /// Extend the selection inside the caption under edit.
+    Text,
+    /// Only a preview until button-up. The view and history still describe the old crop.
+    Crop {
+        start: Pt,
+        first: Rect,
+        rect: Rect,
+    },
     /// Drawing object `index` from `start`.
     Draw {
         index: usize,
         start: Pt,
-        before: Snapshot,
+        /// Preserve all source pixels touched at press time, even across a zoom or resize.
+        first: Option<Rect>,
+        before: Change,
     },
     /// Moving object `index`, grabbed at image point `grab`. `created`: a counter just placed.
     Move {
         index: usize,
         grab: Pt,
         original: Object,
-        before: Snapshot,
+        before: Change,
         created: bool,
     },
     Handle {
         index: usize,
         handle: Handle,
+        grab: Pt,
+        point: Pt,
         original: Object,
-        before: Snapshot,
+        before: Change,
     },
     Pan {
         last: (f32, f32),
@@ -236,7 +308,7 @@ enum Target {
     Toolbar(Option<Button>),
     ZoomLabel,
     DragOut,
-    Handle(Handle),
+    Handle(Handle, Pt),
     Object(usize),
     Canvas,
 }
@@ -280,10 +352,15 @@ fn hash_object(o: &Object, h: &mut impl Hasher) {
         Shape::Line { a, b }
         | Shape::Arrow { a, b }
         | Shape::Rect { a, b }
+        | Shape::Redact { a, b }
         | Shape::Ellipse { a, b } => [a, b],
         Shape::Counter { at, counting, n } => {
             (counting, n).hash(h);
             [at, at]
+        }
+        Shape::Text(ref caption) => {
+            (&caption.text, caption.style).hash(h);
+            [caption.at, caption.at]
         }
     };
     for p in points {
@@ -306,11 +383,44 @@ struct Visual {
     key: u64,
 }
 
+/// Immutable input for one output operation. A worker can flatten the annotations
+/// without holding the editor or copying the base image on the window thread.
+#[derive(Clone)]
+pub struct Snapshot {
+    image: Arc<Pixmap>,
+    objects: Arc<[Object]>,
+    k: f32,
+    crop: Rect,
+}
+
+impl Snapshot {
+    pub fn render(&self) -> Arc<Pixmap> {
+        if self.objects.is_empty() && self.crop == crop::full(&self.image) {
+            self.image.clone()
+        } else {
+            Arc::new(render::flatten_crop(
+                &self.image,
+                &self.objects,
+                self.k,
+                self.crop,
+            ))
+        }
+    }
+
+    /// A delayed export remains valid across view changes, but never edits.
+    pub fn matches(&self, editor: &Editor) -> bool {
+        Arc::ptr_eq(&self.image, &editor.image)
+            && self.crop == editor.view.crop()
+            && self.objects.as_ref() == editor.objects
+    }
+}
+
 pub struct Editor {
-    image: Pixmap,
+    image: Arc<Pixmap>,
     k: f32,
     name: String,
     has_file: bool,
+    private: bool,
     destination: Destination,
     os: Os,
     palette: &'static Palette,
@@ -324,11 +434,17 @@ pub struct Editor {
     /// What `N` picks.
     counting: Counting,
     color: usize,
+    redact_color: usize,
     width: Width,
-    history: History<Snapshot>,
+    history: History<Change>,
+    writing: Option<Writing>,
+    text_style: TextStyle,
 
     drag: Drag,
     pointer: Option<(f32, f32)>,
+    /// The view in which the current gesture last received a physical pointer
+    /// position. Re-centering or zooming alone must not change its source pixels.
+    pointer_view: View,
     shift: bool,
     space: bool,
     hover_button: Option<Button>,
@@ -346,6 +462,7 @@ pub struct Editor {
     tooltip_sprite: Option<Placed>,
     zoom_sprite: Option<Placed>,
     drag_sprite: Option<Placed>,
+    enter_sprite: Option<Placed>,
     notice_sprite: Option<Placed>,
     notice_alpha: u8,
     visuals: Vec<Visual>,
@@ -354,13 +471,27 @@ pub struct Editor {
 
 impl Editor {
     pub fn new(open: Open, now: Instant) -> Self {
+        Self::open(open, now, false)
+    }
+
+    /// A capture awaiting explicit output. Closing discards it even if it has edits.
+    pub fn new_private(open: Open, now: Instant) -> Self {
+        Self::open(open, now, true)
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.private
+    }
+
+    fn open(open: Open, now: Instant, private: bool) -> Self {
         let size = (open.image.width(), open.image.height());
         let view = View::new(size, open.window, open.scale);
         let mut editor = Self {
-            image: open.image,
+            image: Arc::new(open.image),
             k: open.image_scale,
             name: open.name,
-            has_file: open.has_file,
+            has_file: open.has_file && !private,
+            private,
             destination: open.destination,
             os: open.os,
             palette: Palette::of(open.dark),
@@ -369,13 +500,17 @@ impl Editor {
             objects: Vec::new(),
             selected: None,
             hovered: None,
-            tool: Tool::Arrow,
+            tool: if private { Tool::Redact } else { Tool::Arrow },
             counting: Counting::Numbers,
             color: 0,
+            redact_color: 6,
             width: Width::M,
             history: History::default(),
+            writing: None,
+            text_style: TextStyle::default(),
             drag: Drag::None,
             pointer: None,
+            pointer_view: view,
             shift: false,
             space: false,
             hover_button: None,
@@ -391,6 +526,7 @@ impl Editor {
             tooltip_sprite: None,
             zoom_sprite: None,
             drag_sprite: None,
+            enter_sprite: None,
             notice_sprite: None,
             notice_alpha: 0,
             visuals: Vec::new(),
@@ -408,6 +544,47 @@ impl Editor {
         self.tool
     }
 
+    /// Bounds of a currently visible toolbar control, in window pixels.
+    pub fn button_rect(&self, button: Button) -> Rect {
+        self.toolbar.button_rect(button)
+    }
+
+    /// While true, send printable input, including spaces, as [`Input::Text`].
+    pub fn typing(&self) -> bool {
+        self.writing.is_some()
+    }
+
+    fn enter_hint(&self) -> &'static str {
+        if self.private {
+            if self.typing() {
+                return "Сначала правки · Enter — принять текст";
+            }
+            return match self.destination {
+                Destination::Clipboard => "Сначала правки · Enter — в буфер · Esc — отмена",
+                Destination::File => "Сначала правки · Enter — в файл · Esc — отмена",
+                Destination::Both => "Сначала правки · Enter — в файл и буфер · Esc — отмена",
+            };
+        }
+        if self.typing() {
+            return "Enter — принять текст";
+        }
+        match self.destination {
+            Destination::Clipboard => "Enter — в буфер и закрыть",
+            Destination::File => "Enter — в файл и закрыть",
+            Destination::Both => "Enter — в файл и буфер, затем закрыть",
+        }
+    }
+
+    /// Reveal the image when the pointer reaches the hint.
+    fn visible_hint(&self) -> Option<&Placed> {
+        self.enter_sprite.as_ref().filter(|hint| {
+            self.notice.is_none()
+                && self
+                    .pointer
+                    .is_none_or(|(x, y)| !hint.rect().contains(x as i32, y as i32))
+        })
+    }
+
     pub fn objects(&self) -> &[Object] {
         &self.objects
     }
@@ -422,22 +599,51 @@ impl Editor {
 
     /// There are edits: copying or saving them closes the window, so the file never has any.
     pub fn dirty(&self) -> bool {
+        if self.view.crop() != crop::full(&self.image) {
+            return true;
+        }
+        if self.objects.len() == 1 && self.typing() {
+            return self
+                .selected_caption()
+                .is_some_and(|c| !c.text.trim().is_empty());
+        }
         !self.objects.is_empty()
     }
 
     /// The window title: the file name, with `*` before it on Windows while there are unsaved
     /// edits (macOS shows them with `setDocumentEdited`).
     pub fn title(&self) -> String {
-        if self.os == Os::Windows && self.dirty() {
+        let title = if self.private {
+            format!("Сначала правки — {}", self.name)
+        } else if self.os == Os::Windows && self.dirty() {
             format!("* {}", self.name)
         } else {
             self.name.clone()
+        };
+        let r = self.view.crop();
+        if r != crop::full(&self.image) {
+            format!("{title} — {} × {}", r.width, r.height)
+        } else {
+            title
         }
     }
 
     /// The image with the annotations drawn into it: what is copied and saved.
     pub fn result(&self) -> Pixmap {
-        render::flatten(&self.image, &self.objects, self.k)
+        render::flatten_crop(&self.image, &self.objects, self.k, self.view.crop())
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            image: self.image.clone(),
+            objects: self.objects.as_slice().into(),
+            k: self.k,
+            crop: self.view.crop(),
+        }
+    }
+
+    pub fn drag_ready(&mut self, now: Instant) {
+        self.show(Notice::DragReady, now);
     }
 
     pub fn take_requests(&mut self) -> Vec<Request> {
@@ -497,20 +703,38 @@ impl Editor {
     }
 
     pub fn handle(&mut self, input: Input, now: Instant) {
+        let previous_crop = self.crop_preview();
         match input {
+            Input::Text(c) => {
+                if self.typing() {
+                    self.insert_text(c.encode_utf8(&mut [0; 4]), now);
+                }
+                return;
+            }
             Input::Move { x, y, shift } => {
-                self.pointer = Some((x, y));
-                self.shift = shift;
+                self.update_pointer(x, y, shift);
                 self.on_move(x, y, now);
+                // Only a physical move while the button is down can confirm a file drag.
+                // A zoom, resize, key or release may also call on_move.
+                if let Drag::Out {
+                    from,
+                    started: false,
+                } = self.drag
+                    && (x - from.0).abs().max((y - from.1).abs()) >= MIN_DRAG * self.scale()
+                {
+                    self.drag = Drag::Out {
+                        from,
+                        started: true,
+                    };
+                    self.requests.push(Request::DragFile);
+                }
             }
             Input::Down { x, y, shift } => {
-                self.pointer = Some((x, y));
-                self.shift = shift;
+                self.update_pointer(x, y, shift);
                 self.on_down(x, y, now);
             }
             Input::Up { x, y, shift } => {
-                self.pointer = Some((x, y));
-                self.shift = shift;
+                self.update_pointer(x, y, shift);
                 self.on_up(x, y, now);
             }
             Input::Leave => {
@@ -562,8 +786,11 @@ impl Editor {
                 if matches!(self.drag, Drag::Out { started: true, .. }) {
                     // A file drag in progress ends with DragEnded: a drop on the desktop takes
                     // the focus before the drag reports it.
-                } else if matches!(self.drag, Drag::Out { .. }) {
-                    // Lost, not released: no hint.
+                } else if matches!(
+                    self.drag,
+                    Drag::Out { .. } | Drag::Button(_) | Drag::ZoomLabel
+                ) {
+                    // Losing capture is neither a click nor a release.
                     self.drag = Drag::None;
                 } else if let Some((x, y)) = self.pointer
                     && !matches!(self.drag, Drag::None)
@@ -582,26 +809,53 @@ impl Editor {
                 }
             }
         }
+        self.damage_crop(previous_crop);
         self.refresh(now);
     }
 
-    /// After the view changed under a still cursor: the drag and the hover follow.
+    fn update_pointer(&mut self, x: f32, y: f32, shift: bool) {
+        if self.pointer != Some((x, y)) || matches!(self.drag, Drag::None) {
+            if self.pointer_view != self.view
+                && let Some((px, py)) = self.pointer
+                && let Drag::Move { grab, .. } | Drag::Handle { grab, .. } = &mut self.drag
+            {
+                // A move or resize is relative to the grabbed point. Preserve
+                // the accumulated displacement and apply only the new motion
+                // in the new view, even when it arrives with button-up.
+                let delta = self.pointer_view.to_image(px, py) - *grab;
+                *grab = self.view.to_image(px, py) - delta;
+            }
+            self.pointer_view = self.view;
+        }
+        self.pointer = Some((x, y));
+        self.shift = shift;
+    }
+
+    /// Hover follows the current view. An active gesture uses the last pointer sample.
     fn follow_pointer(&mut self, now: Instant) {
         if let Some((x, y)) = self.pointer {
             self.on_move(x, y, now);
         }
     }
 
-    fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            objects: self.objects.clone(),
+    fn before_edit(&self, index: usize) -> Change {
+        Change {
+            index,
+            edit: Edit::Replace(self.objects[index].clone()),
             selected: self.selected,
         }
     }
 
-    fn restore(&mut self, s: Snapshot) {
-        self.objects = s.objects;
-        self.selected = s.selected.filter(|&i| i < self.objects.len());
+    fn before_insert(&self) -> Change {
+        Change {
+            index: self.objects.len(),
+            edit: Edit::Remove,
+            selected: self.selected,
+        }
+    }
+
+    fn restore(&mut self, change: Change) {
+        change.apply(&mut self.objects, &mut self.selected, &mut self.view);
         self.hovered = None;
     }
 
@@ -610,9 +864,10 @@ impl Editor {
     }
 
     fn clamp_to_image(&self, p: Pt) -> Pt {
+        let r = self.view.crop();
         Pt::new(
-            p.x.clamp(0.0, self.image.width() as f32),
-            p.y.clamp(0.0, self.image.height() as f32),
+            p.x.clamp(r.x as f32, r.right() as f32),
+            p.y.clamp(r.y as f32, r.bottom() as f32),
         )
     }
 
@@ -632,36 +887,40 @@ impl Editor {
         if chrome::drag_out_rect(self.window(), s).contains(xi, yi) {
             return Target::DragOut;
         }
-        if let Some(i) = self.selected {
+        if let Some(i) = self.selected
+            && !self.typing()
+        {
             let reach = render::handle_reach(s);
             let nearest = self.objects[i]
-                .handles()
+                .handles_at(self.k)
                 .into_iter()
+                .filter(|&(_, p)| self.clamp_to_image(p) == p)
                 .map(|(h, p)| {
                     let (hx, hy) = self.view.to_window(p);
-                    (h, (hx - x).abs().max((hy - y).abs()))
+                    (h, p, (hx - x).abs().max((hy - y).abs()))
                 })
-                .filter(|&(_, d)| d <= reach)
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((h, _)) = nearest {
-                return Target::Handle(h);
+                .filter(|&(_, _, d)| d <= reach)
+                .min_by(|a, b| a.2.total_cmp(&b.2));
+            if let Some((h, p, _)) = nearest {
+                return Target::Handle(h, p);
             }
         }
-        if self.tool == Tool::Select {
+        if matches!(self.tool, Tool::Select | Tool::Text) && self.view.shown().contains(xi, yi) {
             let p = self.view.to_image(x, y);
             let slack = HIT_SLACK * s * self.view.image_per_window();
-            if let Some(i) = (0..self.objects.len())
-                .rev()
-                .find(|&i| self.objects[i].hit(p, self.k, slack))
-            {
+            if let Some(i) = (0..self.objects.len()).rev().find(|&i| {
+                (self.tool == Tool::Select || matches!(self.objects[i].shape, Shape::Text(_)))
+                    && self.objects[i].hit(p, self.k, slack)
+            }) {
                 return Target::Object(i);
             }
             // Inside a rectangle or an ellipse: what lies in it is hit first, by the pass above,
             // and of nested shapes the smallest wins.
-            if let Some((i, _)) = (0..self.objects.len())
-                .rev()
-                .filter_map(|i| Some((i, self.objects[i].encloses(p)?)))
-                .min_by(|a, b| a.1.total_cmp(&b.1))
+            if self.tool == Tool::Select
+                && let Some((i, _)) = (0..self.objects.len())
+                    .rev()
+                    .filter_map(|i| Some((i, self.objects[i].encloses(p)?)))
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
             {
                 return Target::Object(i);
             }
@@ -688,25 +947,54 @@ impl Editor {
             _ => None,
         };
 
-        match self.drag.clone() {
+        let view = self.pointer_view;
+        match &self.drag {
+            Drag::Text => self.extend_text_selection(view.to_image(x, y)),
+            Drag::Crop { start, first, .. } => {
+                let (x, y) = if self.shift {
+                    view.to_window(constrain(false, *start, view.to_image(x, y)))
+                } else {
+                    (x, y)
+                };
+                self.drag = Drag::Crop {
+                    start: *start,
+                    first: *first,
+                    rect: first.union(&crop::footprint(&view, x, y)),
+                };
+            }
             Drag::Pan { last } => {
                 self.view.scroll(x - last.0, y - last.1);
                 self.drag = Drag::Pan { last: (x, y) };
             }
-            Drag::Draw { index, start, .. } => {
-                let mut p = self.clamp_to_image(self.view.to_image(x, y));
-                let o = &mut self.objects[index];
+            Drag::Draw {
+                index,
+                start,
+                first,
+                ..
+            } => {
+                let start = *start;
+                let mut p = self.clamp_to_image(view.to_image(x, y));
+                let o = &mut self.objects[*index];
                 let line = matches!(o.shape, Shape::Line { .. } | Shape::Arrow { .. });
                 if self.shift {
                     p = constrain(line, start, p);
                 }
                 let (a, b) = (start, p);
                 o.shape = match o.shape {
+                    Shape::Redact { .. } if let Some(first) = first => {
+                        let (x, y) = if self.shift {
+                            view.to_window(b)
+                        } else {
+                            (x, y)
+                        };
+                        let (a, b) = crop::corners(first.union(&crop::footprint(&view, x, y)));
+                        Shape::Redact { a, b }
+                    }
                     Shape::Line { .. } => Shape::Line { a, b },
                     Shape::Arrow { .. } => Shape::Arrow { a, b },
                     Shape::Rect { .. } => Shape::Rect { a, b },
                     Shape::Ellipse { .. } => Shape::Ellipse { a, b },
-                    shape => shape,
+                    _ => return,
                 };
             }
             Drag::Move {
@@ -715,45 +1003,37 @@ impl Editor {
                 original,
                 ..
             } => {
-                let mut d = self.view.to_image(x, y) - grab;
+                let mut d = view.to_image(x, y) - *grab;
                 // The object's middle stays on the image, so it cannot be lost off its edge.
                 let c = original.bounds(self.k).center();
-                d = self.clamp_to_image(c + d) - c;
-                let mut o = original;
+                d = self.move_delta(original, c, d);
+                let mut o = original.clone();
                 o.translate(d);
-                self.objects[index] = o;
+                self.objects[*index] = o;
             }
             Drag::Handle {
                 index,
                 handle,
+                grab,
+                point,
                 original,
                 ..
             } => {
-                let mut to = self.clamp_to_image(self.view.to_image(x, y));
+                let delta = view.to_image(x, y) - *grab;
+                if delta == Pt::default() {
+                    self.objects[*index] = original.clone();
+                    return;
+                }
+                let mut to = self.clamp_to_image(*point + delta);
                 if self.shift
                     && let Shape::Line { a, b } | Shape::Arrow { a, b } = original.shape
                 {
                     let fixed = if handle.0 == 0 { b } else { a };
                     to = constrain(true, fixed, to);
                 }
-                let mut o = original;
-                o.drag_handle(&original, handle, to);
-                self.objects[index] = o;
+                self.objects[*index].drag_handle_at(original, *handle, to, self.k);
             }
-            Drag::Out {
-                from,
-                started: false,
-            } => {
-                let reach = MIN_DRAG * self.scale();
-                if (x - from.0).abs().max((y - from.1).abs()) >= reach {
-                    self.drag = Drag::Out {
-                        from,
-                        started: true,
-                    };
-                    self.requests.push(Request::DragFile);
-                }
-            }
-            Drag::None | Drag::Button(_) | Drag::ZoomLabel | Drag::Out { started: true, .. } => {}
+            Drag::None | Drag::Button(_) | Drag::ZoomLabel | Drag::Out { .. } => {}
         }
     }
 
@@ -765,6 +1045,20 @@ impl Editor {
             return;
         }
         let target = self.target(x, y);
+        if matches!(target, Target::Canvas | Target::Object(_))
+            && self.tool == Tool::Text
+            && !self.space
+        {
+            self.begin_text(x, y, target);
+            if self.typing() {
+                self.drag = Drag::Text;
+            }
+            self.on_move(x, y, now);
+            return;
+        }
+        if !matches!(target, Target::Toolbar(_) | Target::ZoomLabel) {
+            self.finish_text();
+        }
         self.drag = match target {
             Target::Toolbar(None) => Drag::None,
             Target::Toolbar(Some(b)) if self.enabled(b) => Drag::Button(b),
@@ -775,12 +1069,16 @@ impl Editor {
                 started: false,
             },
             _ if self.space => Drag::Pan { last: (x, y) },
-            Target::Handle(handle) => match self.selected {
+            Target::Handle(handle, point) => match self.selected {
                 Some(index) => Drag::Handle {
                     index,
                     handle,
-                    original: self.objects[index],
-                    before: self.snapshot(),
+                    // The marker's hit area is wider than its center. Move the handle by
+                    // the cursor delta, not to the location where the user grabbed it.
+                    grab: self.view.to_image(x, y),
+                    point,
+                    original: self.objects[index].clone(),
+                    before: self.before_edit(index),
                 },
                 None => Drag::None,
             },
@@ -789,8 +1087,8 @@ impl Editor {
                 Drag::Move {
                     index,
                     grab: self.view.to_image(x, y),
-                    original: self.objects[index],
-                    before: self.snapshot(),
+                    original: self.objects[index].clone(),
+                    before: self.before_edit(index),
                     created: false,
                 }
             }
@@ -801,9 +1099,18 @@ impl Editor {
 
     fn start_drawing(&mut self, x: f32, y: f32) -> Drag {
         let p = self.clamp_to_image(self.view.to_image(x, y));
-        let before = self.snapshot();
+        let before = self.before_insert();
         let shape = match self.tool {
-            Tool::Select => {
+            Tool::Crop => {
+                let first = crop::footprint(&self.view, x, y);
+                return Drag::Crop {
+                    start: p,
+                    first,
+                    rect: first,
+                };
+            }
+            Tool::Redact => Shape::Redact { a: p, b: p },
+            Tool::Select | Tool::Text => {
                 self.selected = None;
                 return Drag::None;
             }
@@ -819,18 +1126,19 @@ impl Editor {
         };
         let object = Object {
             shape,
-            color: self.color,
+            color: self.current_color(),
             width: self.width,
         };
+        let counter = matches!(object.shape, Shape::Counter { .. });
         self.objects.push(object);
         let index = self.objects.len() - 1;
         self.selected = Some(index);
-        if matches!(shape, Shape::Counter { .. }) {
+        if counter {
             // Placed at once; dragging moves it.
             Drag::Move {
                 index,
                 grab: p,
-                original: object,
+                original: self.objects[index].clone(),
                 before,
                 created: true,
             }
@@ -838,17 +1146,29 @@ impl Editor {
             Drag::Draw {
                 index,
                 start: p,
+                first: (self.tool == Tool::Redact).then(|| crop::footprint(&self.view, x, y)),
                 before,
             }
         }
     }
 
     fn on_up(&mut self, x: f32, y: f32, now: Instant) {
+        // The last motion can be coalesced with the release. Never initiate an
+        // outgoing file drag here: it requires the button still to be down.
+        if self.editing() || matches!(self.drag, Drag::Pan { .. } | Drag::Text) {
+            self.on_move(x, y, now);
+        }
         let drag = std::mem::replace(&mut self.drag, Drag::None);
         let target = self.target(x, y);
         match drag {
+            Drag::Crop { first, rect, .. } => {
+                if first != rect {
+                    self.finish_crop(rect);
+                }
+            }
             Drag::Draw { index, before, .. } => {
-                let min = MIN_DRAG * self.scale() * self.view.image_per_window();
+                let min =
+                    MIN_DRAG * self.pointer_view.scale() * self.pointer_view.image_per_window();
                 if self.objects[index].is_degenerate(min) {
                     // A click: nothing drawn, and the selection is let go.
                     self.objects.remove(index);
@@ -897,15 +1217,15 @@ impl Editor {
                     self.show(Notice::DragHint, now);
                 }
             }
-            Drag::Out { started: true, .. } | Drag::Pan { .. } | Drag::None => {}
+            Drag::Out { started: true, .. } | Drag::Pan { .. } | Drag::Text | Drag::None => {}
         }
         self.on_move(x, y, now);
     }
 
     fn enabled(&self, b: Button) -> bool {
         match b {
-            Button::Undo => self.history.can_undo(),
-            Button::Redo => self.history.can_redo(),
+            Button::Undo => self.history.can_undo() || self.text_changed(),
+            Button::Redo => self.history.can_redo() && !self.text_changed(),
             _ => true,
         }
     }
@@ -915,15 +1235,26 @@ impl Editor {
             Button::Tool(t) => self.set_tool(t),
             Button::Color(c) => self.set_color(c),
             Button::Width(w) => self.set_width(w),
+            Button::Smaller | Button::Size | Button::Larger | Button::Outline | Button::Shadow => {
+                self.text_property(b)
+            }
             Button::Undo => self.undo(),
             Button::Redo => self.redo(),
             Button::Copy => self.copy_and_close(),
             Button::Save => self.save_and_close(),
+            Button::SaveCopy => self.save_copy_and_close(),
             Button::Close => self.close(),
         }
     }
 
     fn set_tool(&mut self, tool: Tool) {
+        self.finish_text();
+        if matches!(tool, Tool::Crop | Tool::Redact)
+            || (tool != Tool::Select && self.redacting())
+            || (tool != Tool::Select && (tool == Tool::Text) != self.selected_caption().is_some())
+        {
+            self.selected = None;
+        }
         self.tool = tool;
         if let Tool::Counter(c) = tool {
             self.counting = c;
@@ -933,16 +1264,62 @@ impl Editor {
     /// Changes the selected object, as one step of history.
     fn edit_selected(&mut self, change: impl FnOnce(&mut Object)) {
         let Some(i) = self.selected else { return };
-        let before = self.snapshot();
+        if self.typing() {
+            change(&mut self.objects[i]);
+            return;
+        }
+        let before = self.before_edit(i);
         change(&mut self.objects[i]);
-        if self.objects[i] != before.objects[i] {
+        if matches!(&before.edit, Edit::Replace(o) if *o != self.objects[i]) {
             self.history.record(before, None);
         }
     }
 
     fn set_color(&mut self, color: usize) {
-        self.color = color;
+        if self.redacting() {
+            self.redact_color = color;
+        } else {
+            self.color = color;
+        }
         self.edit_selected(|o| o.color = color);
+    }
+
+    fn redacting(&self) -> bool {
+        self.selected.map_or(self.tool == Tool::Redact, |i| {
+            matches!(self.objects[i].shape, Shape::Redact { .. })
+        })
+    }
+
+    fn current_color(&self) -> usize {
+        if self.tool == Tool::Redact {
+            self.redact_color
+        } else {
+            self.color
+        }
+    }
+
+    fn move_delta(&self, object: &Object, center: Pt, delta: Pt) -> Pt {
+        // A partly cropped shape can have its center outside the visible frame.
+        // Grabbing it without moving must not pull the rest into the image.
+        let bounds = self.view.crop();
+        let (a, b) = crop::corners(bounds);
+        if matches!(object.shape, Shape::Redact { .. }) {
+            // Odd-sized masks have a half-pixel center. Clamp the displacement
+            // itself so all four edges stay on the pixel grid, even at the edge.
+            let axis = |d: f32, c: f32, lo: f32, hi: f32| {
+                d.round()
+                    .clamp((lo - c).ceil().min(0.), (hi - c).floor().max(0.))
+            };
+            return Pt::new(
+                axis(delta.x, center.x, a.x, b.x),
+                axis(delta.y, center.y, a.y, b.y),
+            );
+        }
+        let p = center + delta;
+        Pt::new(
+            p.x.clamp(a.x.min(center.x), b.x.max(center.x)),
+            p.y.clamp(a.y.min(center.y), b.y.max(center.y)),
+        ) - center
     }
 
     fn set_width(&mut self, width: Width) {
@@ -953,44 +1330,71 @@ impl Editor {
     fn editing(&self) -> bool {
         matches!(
             self.drag,
-            Drag::Draw { .. } | Drag::Move { .. } | Drag::Handle { .. }
+            Drag::Draw { .. } | Drag::Move { .. } | Drag::Handle { .. } | Drag::Crop { .. }
         )
     }
 
     fn undo(&mut self) {
-        if !self.editing()
-            && let Some(prev) = self.history.undo(self.snapshot())
-        {
-            self.restore(prev);
-        }
+        self.step_history(false);
     }
 
     fn redo(&mut self) {
-        if !self.editing()
-            && let Some(next) = self.history.redo(self.snapshot())
-        {
-            self.restore(next);
+        self.step_history(true);
+    }
+
+    fn step_history(&mut self, redo: bool) {
+        if !self.editing() {
+            self.finish_text();
+            self.history.step(redo, |change| {
+                change.apply(&mut self.objects, &mut self.selected, &mut self.view)
+            });
+            if self.tool == Tool::Crop
+                || (self.tool == Tool::Redact && !self.redacting())
+                || (self.tool == Tool::Text && self.selected_caption().is_none())
+            {
+                self.selected = None;
+            }
+            self.hovered = None;
         }
     }
 
     /// Copies the result and closes; the edits go into the file too, when there is one.
     fn copy_and_close(&mut self) {
+        self.finish_text();
         self.requests.push(Request::SaveAndClose {
             file: self.has_file && self.dirty(),
             copy: true,
         });
     }
 
-    /// Saves the result (into a new file when there is none), copies it and closes.
+    /// Save, also copying the result in a regular editing session.
     fn save_and_close(&mut self) {
-        self.requests.push(Request::SaveAndClose {
-            file: self.dirty() || !self.has_file,
-            copy: true,
-        });
+        self.finish_text();
+        self.finish_output(true, !self.private);
     }
 
-    /// Closes; edits are never dropped, so with edits this is [`Self::save_and_close`].
+    fn save_copy_and_close(&mut self) {
+        self.finish_text();
+        self.requests.push(Request::SaveCopyAndClose);
+    }
+
+    fn finish_output(&mut self, file: bool, copy: bool) {
+        let request = if file && self.has_file && !self.dirty() {
+            Request::EnsureFileAndClose { copy }
+        } else {
+            Request::SaveAndClose { file, copy }
+        };
+        self.requests.push(request);
+    }
+
+    /// Closing a private session always discards it. A regular session saves edits.
     fn close(&mut self) {
+        if self.private {
+            self.requests.clear();
+            self.requests.push(Request::Close);
+            return;
+        }
+        self.finish_text();
         if self.dirty() {
             self.save_and_close();
         } else {
@@ -999,6 +1403,33 @@ impl Editor {
     }
 
     fn on_key(&mut self, key: Key, ctrl: bool, shift: bool, now: Instant) {
+        if key == Key::Escape
+            && matches!(
+                self.drag,
+                Drag::Out { .. } | Drag::Button(_) | Drag::Pan { .. } | Drag::ZoomLabel
+            )
+        {
+            self.drag = Drag::None;
+            self.requests.retain(|r| *r != Request::DragFile);
+            return;
+        }
+        if self.private && self.typing() && ctrl && key == Key::Char('c') {
+            self.show(Notice::FinishText, now);
+            return;
+        }
+        // A keyboard shortcut while a button is held must not publish the image
+        // or switch tools underneath an in-progress gesture.
+        if self.private && !matches!(self.drag, Drag::None | Drag::Text) && !self.editing() {
+            return;
+        }
+        if self.typing() && self.text_key(key, ctrl, shift, now) {
+            return;
+        }
+        if self.private
+            && ((key == Key::Enter && (ctrl || shift)) || (key == Key::Char('c') && ctrl && shift))
+        {
+            return;
+        }
         match key {
             Key::Shift => return self.follow_pointer(now),
             Key::Space => {
@@ -1021,16 +1452,15 @@ impl Editor {
         match (key, ctrl) {
             (Key::Escape, _) => self.close(),
             (Key::Enter, _) => {
-                let file = self.destination.file() && (self.dirty() || !self.has_file);
-                self.requests.push(Request::SaveAndClose {
-                    file,
-                    copy: self.destination.clipboard(),
-                });
+                self.finish_output(self.destination.file(), self.destination.clipboard());
             }
             (Key::Delete | Key::Backspace, false) => {
                 if let Some(i) = self.selected {
-                    let before = self.snapshot();
-                    self.objects.remove(i);
+                    let before = Change {
+                        index: i,
+                        edit: Edit::Insert(self.objects.remove(i)),
+                        selected: self.selected,
+                    };
                     self.selected = None;
                     self.hovered = None;
                     self.history.record(before, None);
@@ -1045,7 +1475,12 @@ impl Editor {
                     _ => Pt::new(0.0, step),
                 };
                 if let Some(i) = self.selected {
-                    let before = self.snapshot();
+                    let before = self.before_edit(i);
+                    let c = self.objects[i].bounds(self.k).center();
+                    let d = self.move_delta(&self.objects[i], c, d);
+                    if d == Pt::default() {
+                        return;
+                    }
                     self.objects[i].translate(d);
                     // A run of nudges of one object is one step.
                     self.history.record(before, Some(i as u64));
@@ -1056,6 +1491,7 @@ impl Editor {
                 'z' => self.undo(),
                 'y' if self.os == Os::Windows => self.redo(),
                 'c' => self.copy_and_close(),
+                's' if shift => self.save_copy_and_close(),
                 's' => self.save_and_close(),
                 '0' => self.view.fit(),
                 '1' => self.view.actual_size(),
@@ -1067,6 +1503,9 @@ impl Editor {
                 'l' => self.set_tool(Tool::Line),
                 'r' => self.set_tool(Tool::Rect),
                 'o' => self.set_tool(Tool::Ellipse),
+                't' => self.set_tool(Tool::Text),
+                'h' => self.set_tool(Tool::Redact),
+                'c' => self.set_tool(Tool::Crop),
                 'n' => {
                     let counting = match self.tool {
                         Tool::Counter(Counting::Numbers) => Counting::Letters,
@@ -1085,8 +1524,9 @@ impl Editor {
     /// The cursor for where the mouse is and what it is doing.
     pub fn cursor(&self) -> Cursor {
         match &self.drag {
+            Drag::Text => return Cursor::Crosshair,
             Drag::Pan { .. } => return Cursor::Grabbing,
-            Drag::Draw { .. } => return Cursor::Crosshair,
+            Drag::Draw { .. } | Drag::Crop { .. } => return Cursor::Crosshair,
             Drag::Move { created: true, .. } => return Cursor::Crosshair,
             Drag::Move { .. } => return Cursor::Move,
             Drag::Handle { index, handle, .. } => {
@@ -1103,10 +1543,11 @@ impl Editor {
             Target::Toolbar(_) | Target::ZoomLabel => Cursor::Arrow,
             Target::DragOut => Cursor::Grab,
             _ if self.space => Cursor::Grab,
-            Target::Handle(h) => match self.selected {
+            Target::Handle(h, _) => match self.selected {
                 Some(i) => Cursor::Resize(self.objects[i].handle_axis(h)),
                 None => Cursor::Arrow,
             },
+            Target::Object(_) if self.tool == Tool::Text => Cursor::Crosshair,
             Target::Object(_) => Cursor::Move,
             Target::Canvas if self.tool == Tool::Select => Cursor::Arrow,
             Target::Canvas => Cursor::Crosshair,
@@ -1124,10 +1565,14 @@ impl Editor {
 
     /// The selected object's handles, window px.
     fn decorations(&self) -> Option<Vec<(f32, f32)>> {
+        if self.typing() {
+            return None;
+        }
         let o = &self.objects[self.selected?];
         Some(
-            o.handles()
+            o.handles_at(self.k)
                 .into_iter()
+                .filter(|&(_, p)| self.clamp_to_image(p) == p)
                 .map(|(_, p)| self.view.to_window(p))
                 .collect(),
         )
@@ -1170,18 +1615,32 @@ impl Editor {
         let shown = self.view.shown();
 
         let size = (shown.width, shown.height);
-        let prepared = hash((size, s.to_bits(), palette.dark));
+        let prepared = hash((size, self.view.crop(), s.to_bits(), palette.dark));
         if self.backdrop.as_ref().is_none_or(|(k, _)| *k != prepared) {
-            let backdrop = Backdrop::new(&self.image, size, s, palette.dark);
+            let backdrop = Backdrop::cropped(&self.image, self.view.crop(), size, s, palette.dark);
             self.backdrop = Some((prepared, backdrop));
         }
 
+        self.toolbar.private = self.private;
+        self.toolbar.action = if self.tool == Tool::Crop {
+            Some(Tool::Crop)
+        } else if self.redacting() {
+            Some(Tool::Redact)
+        } else {
+            None
+        };
+        self.toolbar.text = self
+            .selected_caption()
+            .map(|c| c.style)
+            .or_else(|| (self.tool == Tool::Text).then_some(self.text_style));
         let state = ToolbarState {
             tool: self.tool,
-            color: self.selected.map_or(self.color, |i| self.objects[i].color),
+            color: self
+                .selected
+                .map_or_else(|| self.current_color(), |i| self.objects[i].color),
             width: self.selected.map_or(self.width, |i| self.objects[i].width),
-            can_undo: self.history.can_undo(),
-            can_redo: self.history.can_redo(),
+            can_undo: self.enabled(Button::Undo),
+            can_redo: self.enabled(Button::Redo),
             hover: self.hover_button,
             pressed: match self.drag {
                 Drag::Button(b) => Some(b),
@@ -1196,7 +1655,7 @@ impl Editor {
         let base = self.toolbar_base.as_ref().map(|(_, b)| b);
         keep(
             &mut self.toolbar_sprite,
-            Some(hash((common, state))),
+            Some(hash((common, state, toolbar.text, toolbar.action))),
             || {
                 let sprite = chrome::toolbar(&toolbar, base?, &state, palette);
                 Some((sprite, Point::new(toolbar.rect.x, toolbar.rect.y)))
@@ -1239,6 +1698,18 @@ impl Editor {
             },
         );
 
+        let crop_hint = match self.drag {
+            Drag::Crop { rect, .. } => Some(format!(
+                "Обрезать · {} × {} пикс. · Esc — отмена",
+                rect.width, rect.height
+            )),
+            _ => None,
+        };
+        let enter = crop_hint.as_deref().unwrap_or_else(|| self.enter_hint());
+        keep(&mut self.enter_sprite, Some(hash((common, enter))), || {
+            chrome::enter_hint(window, s, enter, palette)
+        });
+
         let notice = self.notice.as_ref().map(|n| n.notice);
         keep(
             &mut self.notice_sprite,
@@ -1251,10 +1722,28 @@ impl Editor {
                         format!("Не сохранено: {reason}"),
                         palette.danger,
                     ),
+                    Notice::TextLimit => (
+                        Icon::Alert,
+                        palette.warning,
+                        "В надписи помещается до 4096 символов".to_string(),
+                        palette.text_primary,
+                    ),
+                    Notice::FinishText => (
+                        Icon::Alert,
+                        palette.warning,
+                        "Сначала завершите ввод клавишей Enter".to_string(),
+                        palette.text_primary,
+                    ),
                     Notice::DragHint => (
                         Icon::Image,
                         palette.icon_secondary,
                         "Перетащите в папку или чат".to_string(),
+                        palette.text_primary,
+                    ),
+                    Notice::DragReady => (
+                        Icon::Image,
+                        palette.icon_secondary,
+                        "Файл готов. Перетащите ещё раз".to_string(),
                         palette.text_primary,
                     ),
                 };
@@ -1293,6 +1782,11 @@ impl Editor {
                 let mut h = DefaultHasher::new();
                 hash_object(o, &mut h);
                 self.outlined(i).hash(&mut h);
+                if self.selected == Some(i)
+                    && let Some(w) = &self.writing
+                {
+                    (w.caret, w.selection()).hash(&mut h);
+                }
                 v.push(Visual {
                     id: 100 + i as u32,
                     rect: Rect::new(r.x(), r.y(), r.width() as i32, r.height() as i32),
@@ -1302,10 +1796,11 @@ impl Editor {
         }
         v.extend(self.decorations_visual());
         for (id, slot) in [
-            (2, &self.toolbar_sprite),
-            (3, &self.zoom_sprite),
-            (7, &self.drag_sprite),
-            (4, &self.tooltip_sprite),
+            (2, self.toolbar_sprite.as_ref()),
+            (3, self.zoom_sprite.as_ref()),
+            (7, self.drag_sprite.as_ref()),
+            (6, self.visible_hint()),
+            (4, self.tooltip_sprite.as_ref()),
         ] {
             if let Some(p) = slot {
                 v.push(Visual {
@@ -1353,6 +1848,9 @@ impl Editor {
                 render::draw_object(out, o, self.k, t, self.outlined(i));
             }
         }
+        if let (Some(w), Some(caption)) = (&self.writing, self.selected_caption()) {
+            render::draw_caret(out, caption, w, self.k, t);
+        }
         {
             let mut dst = canvas_of(out);
             for piece in region.subtract(&shown) {
@@ -1366,11 +1864,13 @@ impl Editor {
             render::draw_handles(out, &points, s);
         }
         let mut dst = canvas_of(out);
+        self.draw_crop(&mut dst, region);
         for p in [
-            &self.toolbar_sprite,
-            &self.zoom_sprite,
-            &self.drag_sprite,
-            &self.tooltip_sprite,
+            self.toolbar_sprite.as_ref(),
+            self.zoom_sprite.as_ref(),
+            self.drag_sprite.as_ref(),
+            self.visible_hint(),
+            self.tooltip_sprite.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -1403,11 +1903,11 @@ fn canvas_of(out: &mut Pixmap) -> BgrxMut<'_> {
 
 /// What to redraw between two lists of visuals: where any part appeared, went or changed.
 fn diff(old: &[Visual], new: &[Visual]) -> Vec<Rect> {
-    let before: HashMap<u32, &Visual> = old.iter().map(|v| (v.id, v)).collect();
+    let mut before: HashMap<u32, &Visual> = old.iter().map(|v| (v.id, v)).collect();
     let mut out = Vec::new();
     for v in new {
-        match before.get(&v.id) {
-            Some(o) if **o == *v => {}
+        match before.remove(&v.id) {
+            Some(o) if *o == *v => {}
             Some(o) => {
                 out.push(o.rect);
                 out.push(v.rect);
@@ -1415,8 +1915,7 @@ fn diff(old: &[Visual], new: &[Visual]) -> Vec<Rect> {
             None => out.push(v.rect),
         }
     }
-    let ids: Vec<u32> = new.iter().map(|v| v.id).collect();
-    out.extend(old.iter().filter(|o| !ids.contains(&o.id)).map(|o| o.rect));
+    out.extend(before.values().map(|o| o.rect));
     merge(out)
 }
 

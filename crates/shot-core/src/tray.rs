@@ -4,12 +4,25 @@
 use crate::hotkey::{Hotkey, Os};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureMode {
+    Quick,
+    Edit,
+    Repeat,
+    Before,
+    After,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     /// The hotkey did not register: open the settings to change it.
     FixHotkey,
     /// macOS has no Screen Recording permission: open the window that asks for it.
     FixPermission,
-    Capture,
+    Capture(CaptureMode),
+    Recall,
+    Remember,
+    Forget,
     Settings,
     OpenFolder,
     Autostart,
@@ -40,6 +53,12 @@ pub struct State {
     /// macOS lets Shot record the screen; always true on Windows.
     pub permission: bool,
     pub autostart: bool,
+    pub repeat: bool,
+    pub before: bool,
+    pub comparing: bool,
+    pub recognizing: bool,
+    pub has_last: bool,
+    pub remember: bool,
 }
 
 impl State {
@@ -58,6 +77,22 @@ pub fn menu(state: &State, os: Os) -> Vec<Item> {
         enabled: true,
         default: false,
     };
+    let choice = |command, label, enabled, checked| Item::Command {
+        command,
+        label,
+        enabled,
+        checked,
+        shortcut: None,
+        default: false,
+    };
+    let capture = |mode, label, enabled| {
+        choice(
+            Command::Capture(mode),
+            label,
+            state.permission && enabled,
+            false,
+        )
+    };
     let mut items = Vec::new();
     if !state.permission {
         items.extend([
@@ -73,13 +108,48 @@ pub fn menu(state: &State, os: Os) -> Vec<Item> {
     let mac = os == Os::MacOs;
     items.extend([
         Item::Command {
-            command: Command::Capture,
+            command: Command::Capture(CaptureMode::Quick),
             label: "Снять",
             shortcut: state.hotkey_works.then(|| state.hotkey.display(os)),
             checked: false,
             enabled: state.permission,
             default: !mac,
         },
+        capture(CaptureMode::Edit, "Сначала правки…", true),
+        capture(CaptureMode::Repeat, "Повторить область", state.repeat),
+        if state.before {
+            capture(
+                CaptureMode::After,
+                "Снять «После» и сравнить",
+                !state.comparing,
+            )
+        } else {
+            capture(
+                CaptureMode::Before,
+                "Снять «До» для сравнения…",
+                !state.comparing,
+            )
+        },
+        capture(CaptureMode::Text, "Распознать текст…", !state.recognizing),
+        Item::Separator,
+        choice(
+            Command::Recall,
+            "Вернуть последний снимок",
+            state.has_last,
+            false,
+        ),
+        choice(
+            Command::Remember,
+            "Помнить снимок без файла 5 минут",
+            true,
+            state.remember,
+        ),
+        choice(
+            Command::Forget,
+            "Забыть снимок и область",
+            state.has_last || state.repeat || state.before || state.comparing,
+            false,
+        ),
         Item::Separator,
         Item::Command {
             command: Command::Settings,
@@ -134,6 +204,12 @@ mod tests {
             hotkey_works: true,
             permission: true,
             autostart: true,
+            repeat: false,
+            before: false,
+            comparing: false,
+            recognizing: false,
+            has_last: false,
+            remember: false,
         }
     }
 
@@ -153,7 +229,14 @@ mod tests {
         assert_eq!(
             commands(&items),
             [
-                Command::Capture,
+                Command::Capture(CaptureMode::Quick),
+                Command::Capture(CaptureMode::Edit),
+                Command::Capture(CaptureMode::Repeat),
+                Command::Capture(CaptureMode::Before),
+                Command::Capture(CaptureMode::Text),
+                Command::Recall,
+                Command::Remember,
+                Command::Forget,
                 Command::Settings,
                 Command::OpenFolder,
                 Command::Autostart,
@@ -164,7 +247,16 @@ mod tests {
             &items[0],
             Item::Command { shortcut: Some(s), default: true, .. } if s == "Ctrl+Shift+2"
         ));
-        assert!(matches!(&items[4], Item::Command { checked: true, .. }));
+        assert!(matches!(
+            items.iter().find(|i| matches!(
+                i,
+                Item::Command {
+                    command: Command::Autostart,
+                    ..
+                }
+            )),
+            Some(Item::Command { checked: true, .. })
+        ));
         assert_eq!(tooltip(&state(), Os::Windows), "Shot — Ctrl+Shift+2");
     }
 
@@ -180,6 +272,43 @@ mod tests {
         assert_eq!(items[1], Item::Separator);
         assert!(matches!(&items[2], Item::Command { shortcut: None, .. }));
         assert_eq!(tooltip(&s, Os::Windows), "Shot — хоткей не работает");
+    }
+
+    #[test]
+    fn actions_follow_session_state_and_all_capture_modes_require_permission() {
+        let available = |s: State, c: Command| {
+            menu(&s, Os::MacOs).iter().any(|i| {
+                matches!(i,
+            Item::Command {command,enabled:true,..} if *command == c)
+            })
+        };
+        let active = State {
+            repeat: true,
+            before: true,
+            has_last: true,
+            ..state()
+        };
+        for c in [
+            Command::Recall,
+            Command::Capture(CaptureMode::After),
+            Command::Capture(CaptureMode::Repeat),
+        ] {
+            assert!(!available(state(), c));
+            assert!(available(active, c));
+        }
+        let no = State {
+            permission: false,
+            ..active
+        };
+        assert!(!menu(&no, Os::MacOs).iter().any(|i| matches!(
+            i,
+            Item::Command {
+                command: Command::Capture(_),
+                enabled: true,
+                ..
+            }
+        )));
+        assert!(available(no, Command::Recall));
     }
 
     #[test]

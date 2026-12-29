@@ -110,8 +110,12 @@ In text, a hotkey is written with `+` on Windows and as joined symbols on macOS.
 An ordinary OS window with the system frame, not resizable, titled `Настройки Shot`. One instance:
 opening it again brings it to the front. It opens centered on the monitor with the cursor.
 Content 560 wide, its height follows the rows (530 with no error line). Background
-`surface.base`. Every change applies and is saved at once; there is no Save button. `Esc` closes
+`surface.base`. Changes apply immediately. Shot attempts to save each change and replaces the footer with a warning if it fails. `Esc` closes
 the window unless a hotkey is being recorded.
+
+The last valid configuration survives an invalid external edit. Shot does not overwrite that
+edit on automatic saves. On a cold start with a damaged file it warns and uses the clipboard
+only until valid settings are available. A missing file on first use gets the usual defaults.
 
 Layout, top to bottom, padding 24:
 
@@ -178,26 +182,17 @@ Top to bottom:
 
 ### Welcome
 
-Top to bottom:
-
-1. The app icon at 64. 16.
-2. `Shot работает в фоне`, `type.headline`. 8.
-3. `type.body` `text.secondary`. Windows: `Значок Shot — в трее у часов. Если его не видно, он
-   под стрелкой ^.` macOS: `Значок Shot — в меню-баре справа.` 20.
-4. `Снять экран:` in `type.body-strong`, 12, the hotkey in large key caps. 16.
-5. Four rows, 24 high: on the left, 112 wide, a word in `type.body-strong` or a key cap; on the
-   right `type.body` `text.secondary`.
-
-   | Left | Right |
-   |---|---|
-   | Клик | окно под курсором |
-   | Протянуть | область |
-   | `Space` cap | весь экран |
-   | `Esc` cap | отмена |
-
-6. 20, a divider, 16, `Запускать Shot при входе в систему` in `type.body` with a toggle on the
+1. The icon sits to the left of `Shot работает в фоне` and the platform-specific instructions
+   for finding the tray or menu bar icon.
+2. The actual capture shortcut appears in keycaps. If registration failed, show how to start
+   from the menu.
+3. An illustrated example shows how to drag out an area and where the result goes. Use the
+   current destination and folder, eliding a long path with an ellipsis. Omit the folder for
+   clipboard-only captures. Refreshing these values preserves the user's autostart choice.
+4. The remaining three rows explain click, Space and Esc.
+5. 20, a divider, 16, `Запускать Shot при входе в систему` in `type.body` with a toggle on the
    right, on by default.
-7. 24, buttons: secondary `Настройки…` on the left, primary `Готово` on the right. `Enter`:
+6. 24, buttons: secondary `Настройки…` on the left, primary `Готово` on the right. `Enter`:
    Готово. `Esc` closes like Готово.
 
 ## Tray menu
@@ -208,6 +203,14 @@ icon.
 | Windows | macOS | Action |
 |---|---|---|
 | **Снять**, `Ctrl+Shift+2` on the right | Снять `⇧⌘2` | Start a capture |
+| Сначала правки… | Сначала правки… | Open the selection in the [private editor](editor.md) |
+| Повторить область | Повторить область | Repeat the previous rectangular capture in its original mode |
+| Снять «До» для сравнения… | Снять «До» для сравнения… | Offer `Снять «После» и сравнить` for five minutes to open the pair in the private editor |
+| Распознать текст… | Распознать текст… | Review local OCR next to the original. Press and hold to inspect the image, copy every page explicitly or cancel |
+| — | — | |
+| Вернуть последний снимок | Вернуть последний снимок | Reopen one confirmed result, checking any file for changes |
+| Помнить снимок без файла 5 минут | Помнить снимок без файла 5 минут | Opt into retaining one PNG up to 8 MiB for five minutes in this session |
+| Забыть снимок и область | Забыть снимок и область | Clear recall, the rectangle and the pending comparison |
 | — | — | |
 | Настройки… | Настройки… `⌘,` | Open the settings window |
 | Открыть папку | Открыть папку | Open the save folder |
@@ -231,5 +234,5 @@ icon switches to its alert variant and the menu gets a first item and a divider:
 | Hotkey | `Хоткей не работает — изменить…` | The settings window |
 | Permission (macOS) | `Нет разрешения на запись экрана…` | The Screen Recording window |
 
-`Снять` loses its shortcut while the hotkey is broken and is disabled while the permission is
-missing. Windows tooltip: `Shot — хоткей не работает`.
+`Снять` loses its shortcut while the hotkey is broken. All capture commands are disabled
+while permission is missing. Windows tooltip: `Shot — хоткей не работает`.

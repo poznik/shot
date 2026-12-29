@@ -83,13 +83,19 @@ impl Settings {
         let mut s = Settings::defaults(os);
         let table: Table = match text.parse() {
             Ok(t) => t,
-            Err(e) => return (s, vec![format!("not TOML, using defaults: {e}")]),
+            Err(_) => return (s, vec!["invalid TOML".to_owned()]),
         };
         let mut problems = Vec::new();
-        let mut bad = |key: &str, value: &Value| problems.push(format!("{key} = {value}: ignored"));
+        let mut bad = |key: &str| problems.push(format!("{key}: invalid value"));
         for (key, value) in &table {
             let ok = match key.as_str() {
-                "hotkey" => set(&mut s.hotkey, value.as_str().and_then(Hotkey::parse)),
+                "hotkey" => set(
+                    &mut s.hotkey,
+                    value
+                        .as_str()
+                        .and_then(Hotkey::parse)
+                        .filter(|key| key.has_required_modifier(os) && !key.is_reserved(os)),
+                ),
                 "after_capture" => set(
                     &mut s.destination,
                     match value.as_str() {
@@ -140,7 +146,7 @@ impl Settings {
                 _ => true,
             };
             if !ok {
-                bad(key, value);
+                bad(key);
             }
         }
         (s, problems)
@@ -207,7 +213,7 @@ impl Settings {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (Settings::defaults(os), Vec::new()),
             Err(e) => (
                 Settings::defaults(os),
-                vec![format!("{}: {e}, using defaults", path.display())],
+                vec![format!("settings unreadable: {:?}", e.kind())],
             ),
         }
     }
@@ -217,9 +223,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, self.to_toml(os))?;
-        std::fs::rename(&tmp, path)
+        crate::naming::replace_bytes(path, self.to_toml(os).as_bytes())
     }
 }
 
@@ -288,6 +292,21 @@ mod tests {
         assert_eq!(s.captures, HINT_CAPTURES);
         assert!(!s.show_key_hint());
         assert_eq!(problems.len(), 4, "{problems:?}");
+    }
+
+    #[test]
+    fn configuration_obeys_the_recorder_and_does_not_log_values() {
+        for (os, shortcut) in [
+            (Os::Windows, "A"),
+            (Os::MacOs, "Shift+B"),
+            (Os::MacOs, "Cmd+Shift+4"),
+        ] {
+            let (s, problems) = Settings::parse(&format!("hotkey = '{shortcut}'"), os);
+            assert_eq!(s.hotkey, Hotkey::default_for(os));
+            assert_eq!(problems, ["hotkey: invalid value"]);
+        }
+        let (_, errors) = Settings::parse("folder = 'private", Os::Windows);
+        assert!(!errors.join(" ").contains("private"));
     }
 
     #[test]

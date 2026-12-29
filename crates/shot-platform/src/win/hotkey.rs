@@ -6,9 +6,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     UnregisterHotKey,
 };
 
-/// Registers a hotkey for the calling thread: `WM_HOTKEY` with `wParam == id` arrives in this
-/// thread's message queue. Auto-repeat of a held key does not fire it again. Fails when another
-/// program holds the combination.
+/// Register on the calling thread's tray window, or the thread itself in the spike harness.
+/// Auto-repeat of a held key does not fire it again.
 pub fn register_hotkey(id: i32, hotkey: &Hotkey) -> windows::core::Result<()> {
     let mut flags = MOD_NOREPEAT;
     for (on, flag) in [
@@ -21,11 +20,18 @@ pub fn register_hotkey(id: i32, hotkey: &Hotkey) -> windows::core::Result<()> {
             flags |= flag;
         }
     }
-    unsafe { RegisterHotKey(None, id, HOT_KEY_MODIFIERS(flags.0), vk_of(hotkey.key)) }
+    unsafe {
+        RegisterHotKey(
+            super::tray::hotkey_window(),
+            id,
+            HOT_KEY_MODIFIERS(flags.0),
+            vk_of(hotkey.key),
+        )
+    }
 }
 
 pub fn unregister_hotkey(id: i32) {
-    let _ = unsafe { UnregisterHotKey(None, id) };
+    let _ = unsafe { UnregisterHotKey(super::tray::hotkey_window(), id) };
 }
 
 /// Punctuation keys of the US layout and their `VK_OEM_*` codes. Other layouts put other

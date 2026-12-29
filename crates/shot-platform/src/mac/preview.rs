@@ -37,6 +37,11 @@ pub enum PreviewEvent {
     /// The cursor came onto the card.
     Enter(usize),
     Leave(usize),
+    /// Remember the visible action before asynchronous work changes the card.
+    Press {
+        slot: usize,
+        at: Point,
+    },
     /// A click at `at`, in the card's own pixels.
     Click {
         slot: usize,
@@ -87,10 +92,22 @@ struct Mouse {
     event: Option<Retained<NSEvent>>,
 }
 
+struct CardWindow {
+    number: isize,
+    scale: f64,
+    visible: Option<[u32; 2]>,
+}
+
 thread_local! {
-    /// The window number of each slot's card and the scale of its pixels, for [`intercept`].
-    static CARDS: RefCell<Vec<(isize, f64)>> = const { RefCell::new(Vec::new()) };
+    /// Slot metadata shared with the event pump and the capture filter.
+    static CARDS: RefCell<Vec<CardWindow>> = const { RefCell::new(Vec::new()) };
     static MOUSE: RefCell<Mouse> = RefCell::new(Mouse::default());
+}
+
+/// Only visible panels need to be identified. Some OS versions omit hidden spares
+/// from the list of shareable windows even when requested.
+pub(super) fn visible_windows() -> Vec<u32> {
+    CARDS.with_borrow(|cards| cards.iter().filter_map(|c| c.visible).flatten().collect())
 }
 
 pub struct PreviewWindows {
@@ -165,6 +182,7 @@ impl PreviewWindows {
             if m.press.is_some_and(|(s, _)| s == slot) {
                 m.press = None;
                 m.dragged = false;
+                m.event = None;
             }
             if m.dragging == Some(slot) {
                 drag::abandon(Owner::Preview(slot));
@@ -177,6 +195,7 @@ impl PreviewWindows {
         };
         p.card.orderOut(None);
         p.shadow.orderOut(None);
+        CARDS.with_borrow_mut(|cards| cards[slot].visible = None);
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         for panel in [&p.card, &p.shadow] {
@@ -208,7 +227,9 @@ impl PreviewWindows {
             return Ok(());
         };
         let screen = match p.screen {
-            Some(s) if s.monitor.rect.contains(at.x, at.y) => s,
+            // A relocated pin carries a fresh shadow. Its new display can
+            // occupy the old pixel coordinates but use a different scale.
+            Some(s) if shadow.is_none() && s.monitor.rect.contains(at.x, at.y) => s,
             _ => {
                 let s = screen_of(at).ok_or_else(|| Error::new("no screen for the card"))?;
                 p.screen = Some(s);
@@ -216,7 +237,7 @@ impl PreviewWindows {
             }
         };
         let scale = f64::from(screen.monitor.scale);
-        CARDS.with_borrow_mut(|c| c[slot].1 = scale);
+        CARDS.with_borrow_mut(|c| c[slot].scale = scale);
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         let shown = place(&p.shadow, &mut p.shadow_pixels, shadow, shadow_at, screen).and_then(
@@ -236,6 +257,12 @@ impl PreviewWindows {
             // The levels keep every card over every shadow.
             p.shadow.orderFrontRegardless();
             p.card.orderFrontRegardless();
+            let number = p.card.windowNumber();
+            let shadow = p.shadow.windowNumber();
+            CARDS.with_borrow_mut(|cards| {
+                cards[slot].number = number;
+                cards[slot].visible = Some([number as u32, shadow as u32]);
+            });
         }
         CATransaction::flush();
         Ok(())
@@ -244,6 +271,12 @@ impl PreviewWindows {
     /// Asks for [`PreviewEvent::Timer`] after `after`; `None` cancels.
     pub fn set_timer(&self, after: Option<Duration>) {
         set_timer(self.timer, after.map(|d| Instant::now() + d));
+    }
+
+    /// Only start an AppKit drag if this press is still on the same live card.
+    pub fn drag_held(&self, slot: usize) -> bool {
+        MOUSE.with_borrow(|m| m.dragged && m.press.is_some_and(|(s, _)| s == slot))
+            && NSEvent::pressedMouseButtons() & 1 != 0
     }
 
     /// Starts dragging the file at `path` out of the card in `slot`; AppKit ends it via
@@ -311,19 +344,19 @@ pub(super) fn drag_ended(slot: usize, result: Result<(bool, String), Error>) {
 
 impl Pairs {
     fn make_spares(&mut self) -> Result<(), Error> {
-        let mut made = Vec::new();
+        let before = self.list.len();
         while self.list.iter().filter(|p| !p.used).count() < self.spares {
-            made.push(self.add_one()?);
+            self.add_one()?;
         }
-        if !made.is_empty() {
-            self.exclude(&made);
+        if self.list.len() != before {
+            capture::refresh_displays();
         }
         Ok(())
     }
 
     fn add(&mut self) -> Result<usize, Error> {
         let slot = self.add_one()?;
-        self.exclude(&[slot]);
+        capture::refresh_displays();
         Ok(slot)
     }
 
@@ -331,7 +364,13 @@ impl Pairs {
         let mtm = MainThreadMarker::new().ok_or_else(|| Error::new("not the main thread"))?;
         let card = panel(mtm, true);
         let shadow = panel(mtm, false);
-        CARDS.with_borrow_mut(|c| c.push((card.windowNumber(), 1.0)));
+        CARDS.with_borrow_mut(|c| {
+            c.push(CardWindow {
+                number: card.windowNumber(),
+                scale: 1.0,
+                visible: None,
+            })
+        });
         self.list.push(Pair {
             card,
             shadow,
@@ -342,14 +381,6 @@ impl Pairs {
             shadow_pixels: None,
         });
         Ok(self.list.len() - 1)
-    }
-
-    /// Leaves the pairs in `slots` out of captures.
-    fn exclude(&self, slots: &[usize]) {
-        let numbers: Vec<u32> = (slots.iter().map(|&i| &self.list[i]))
-            .flat_map(|p| [p.card.windowNumber() as u32, p.shadow.windowNumber() as u32])
-            .collect();
-        capture::exclude(&numbers);
     }
 }
 
@@ -423,11 +454,12 @@ fn place(
     panel.setFrame_display(screen.rect_to_points(Rect::new(at.x, at.y, w, h)), false);
     let layer = (panel.contentView().and_then(|v| v.layer()))
         .ok_or_else(|| Error::new("a preview panel has no layer"))?;
+    layer.setContentsScale(f64::from(screen.monitor.scale));
     if let Some(b) = pixels
         && b.rect.width == w
         && b.rect.height == h
     {
-        b.lock();
+        b.lock()?;
         copy(sprite, b);
         b.unlock();
         contents_changed(&layer, b);
@@ -436,7 +468,6 @@ fn place(
     let mut b = Bitmap::new(Rect::new(0, 0, w, h))?;
     copy(sprite, &mut b);
     b.unlock();
-    layer.setContentsScale(f64::from(screen.monitor.scale));
     let surface: &AnyObject = b.surface();
     unsafe { layer.setContents(Some(surface)) };
     Ok(pixels.replace(b))
@@ -463,8 +494,8 @@ pub(crate) fn intercept(event: &NSEvent) -> Intercepted {
     let number = event.windowNumber();
     let found = CARDS.with_borrow(|c| {
         c.iter()
-            .position(|card| card.0 == number)
-            .map(|i| (i, c[i].1))
+            .position(|card| card.visible.is_some() && card.number == number)
+            .map(|i| (i, c[i].scale))
     });
     let Some((slot, scale)) = found.filter(|_| number > 0) else {
         return Intercepted::Pass;
@@ -512,7 +543,7 @@ pub(crate) fn intercept(event: &NSEvent) -> Intercepted {
                 m.dragged = false;
                 m.event = Some(event.retain());
             });
-            return Intercepted::Swallow;
+            PreviewEvent::Press { slot, at }
         }
         NSEventType::LeftMouseDragged => {
             let Some(at) = at_px() else {
@@ -545,6 +576,7 @@ pub(crate) fn intercept(event: &NSEvent) -> Intercepted {
                 let was_dragged = m.dragged;
                 let press = m.press.take();
                 m.dragged = false;
+                m.event = None;
                 matches!(press, Some((s, _)) if s == slot && !was_dragged)
             });
             if clicked {
@@ -569,5 +601,5 @@ pub(crate) fn intercept(event: &NSEvent) -> Intercepted {
 
 /// The window number of the card in `slot`, for the dev commands that stand for the mouse.
 pub(crate) fn card_window(slot: usize) -> Option<isize> {
-    CARDS.with_borrow(|c| c.get(slot).map(|card| card.0))
+    CARDS.with_borrow(|c| c.get(slot).map(|card| card.number))
 }

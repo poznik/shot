@@ -146,6 +146,7 @@ pub struct SettingsWindow {
     /// The hint while recording, or why the last recording did not take.
     line: Option<Line>,
     requests: Vec<Request>,
+    issue: Option<&'static str>,
     closed: bool,
     layout: Layout,
     icon: Option<Pixmap>,
@@ -177,6 +178,7 @@ impl SettingsWindow {
             recording: None,
             line: None,
             requests: Vec::new(),
+            issue: None,
             closed: false,
             layout: Layout::default(),
             icon: None,
@@ -203,6 +205,12 @@ impl SettingsWindow {
     /// A hotkey is being recorded: every key goes to the window, `Alt` and `Win` too.
     pub fn recording(&self) -> bool {
         self.recording.is_some()
+    }
+
+    pub fn set_issue(&mut self, issue: Option<&'static str>) -> bool {
+        let changed = self.issue != issue;
+        self.issue = issue;
+        changed
     }
 
     pub fn values(&self) -> &Values {
@@ -702,10 +710,14 @@ impl SettingsWindow {
             pixmap,
             TYPE_CAPTION,
             s,
-            FOOTER,
+            self.issue.unwrap_or(FOOTER),
             pad,
             top,
-            palette.text_secondary,
+            if self.issue.is_some() {
+                palette.danger
+            } else {
+                palette.text_secondary
+            },
         );
     }
 }

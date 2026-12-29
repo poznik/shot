@@ -3,6 +3,8 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use crate::image::{BgrxView, Compression, encode_png};
 
@@ -71,6 +73,54 @@ pub fn save_captures(
         .collect()
 }
 
+/// Identity hints of a saved capture. Check again after encoding, just before replacement.
+/// The OS rename is atomic, but the preceding metadata comparison is best effort.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileStamp {
+    size: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+}
+
+impl FileStamp {
+    pub fn from_file(file: &File) -> io::Result<Self> {
+        Self::from_metadata(file.metadata()?)
+    }
+
+    pub fn read(path: &Path) -> io::Result<Self> {
+        Self::from_metadata(std::fs::symlink_metadata(path)?)
+    }
+
+    fn from_metadata(m: std::fs::Metadata) -> io::Result<Self> {
+        if !m.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Self {
+            size: m.len(),
+            modified: m.modified()?,
+            created: m.created().ok(),
+        })
+    }
+
+    pub fn matches(self, path: &Path) -> bool {
+        Self::read(path).is_ok_and(|stamp| stamp == self)
+    }
+}
+
+/// Decline an overwrite if the capture has disappeared or been edited by another app.
+pub fn replace_capture(
+    path: &Path,
+    image: BgrxView,
+    dpi: f32,
+    expected: FileStamp,
+) -> io::Result<()> {
+    replace_checked(
+        path,
+        |out| encode_png(image, out, Compression::Fast, Some(dpi)),
+        Some(expected),
+    )
+}
+
 /// Writes `image` as a PNG over the file at `path`, the editor's save. The PNG goes into a
 /// temporary file next to it first, which then replaces the file: a failed write leaves the file
 /// as it was.
@@ -89,19 +139,31 @@ fn replace_file(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 ) -> io::Result<()> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let mut temp_name = std::ffi::OsString::from(".");
-    temp_name.push(name);
-    temp_name.push(".shot-tmp");
-    let temp = path.with_file_name(temp_name);
+    replace_checked(path, write, None)
+}
+
+fn replace_checked(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+    expected: Option<FileStamp>,
+) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if path.file_name().is_none() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!(".shot-{}-{id}.tmp", std::process::id()));
+    // A pre-existing path must never be truncated or removed by a failed operation.
+    let file = File::create_new(&temp)?;
     let result = (|| {
-        let mut out = BufWriter::new(File::create(&temp)?);
+        let mut out = BufWriter::new(file);
         write(&mut out)?;
         let file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
         file.sync_all()?;
         drop(file);
+        if expected.is_some_and(|stamp| !stamp.matches(path)) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         std::fs::rename(&temp, path)
     })();
     if result.is_err() {
@@ -126,6 +188,29 @@ mod tests {
         minute: 3,
         second: 5,
     };
+
+    #[test]
+    fn external_replacement_or_deletion_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("shot-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("capture.png");
+        std::fs::write(&file, b"initial").unwrap();
+        let expected = FileStamp::read(&file).unwrap();
+        let result = replace_checked(
+            &file,
+            |out| {
+                out.write_all(b"mine")?;
+                std::fs::write(&file, b"external")
+            },
+            Some(expected),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&file).unwrap(), b"external");
+        std::fs::remove_file(&file).unwrap();
+        assert!(replace_checked(&file, |out| out.write_all(b"mine"), Some(expected)).is_err());
+        assert!(!file.exists());
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn single_capture() {

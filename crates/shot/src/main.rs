@@ -10,15 +10,23 @@
 #[cfg(any(windows, target_os = "macos"))]
 mod app;
 #[cfg(any(windows, target_os = "macos"))]
+mod config;
+#[cfg(any(windows, target_os = "macos"))]
 mod editor;
 #[cfg(any(windows, target_os = "macos"))]
 mod folder_pick;
+#[cfg(any(windows, target_os = "macos"))]
+mod job;
 #[cfg(any(windows, target_os = "macos"))]
 mod log;
 #[cfg(target_os = "macos")]
 mod mac_main;
 #[cfg(any(windows, target_os = "macos"))]
 mod preview;
+#[cfg(any(windows, target_os = "macos"))]
+mod recognition;
+#[cfg(any(windows, target_os = "macos"))]
+mod regions;
 #[cfg(any(windows, target_os = "macos"))]
 mod settings_ui;
 #[cfg(windows)]

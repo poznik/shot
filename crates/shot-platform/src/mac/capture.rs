@@ -2,7 +2,7 @@
 //!
 //! The list of displays and windows SCK captures (`SCShareableContent`) costs tens of milliseconds
 //! to fetch, so it is fetched ahead: at start, whenever the screens change and when Shot makes a
-//! window to leave out of captures (see [`exclude`]). The shot itself is one `SCScreenshotManager`
+//! window to leave out of captures (see [`capture_filter`]). The shot itself is one `SCScreenshotManager`
 //! request per display; the main thread waits for its answer, and the frame is copied out of SCK's
 //! buffer on SCK's own queue.
 //!
@@ -20,7 +20,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, msg_send};
 use objc2_core_foundation::{CFString, CFType};
@@ -28,8 +28,8 @@ use objc2_core_graphics::{CGColorSpace, CGPreflightScreenCaptureAccess, kCGColor
 use objc2_core_media::CMSampleBuffer;
 use objc2_core_video::{
     CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
-    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferUnlockBaseAddress,
+    CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
+    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSString};
 use objc2_io_surface::{
@@ -38,7 +38,7 @@ use objc2_io_surface::{
     IOSurfacePropertyKeyWidth, IOSurfacePurgeabilityState, kIOSurfaceColorSpace,
 };
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCScreenshotManager, SCShareableContent,
+    SCCaptureResolutionType, SCContentFilter, SCScreenshotManager, SCShareableContent,
     SCStreamConfiguration, SCWindow,
 };
 use shot_core::geom::Rect;
@@ -56,10 +56,11 @@ const PATIENCE: Duration = Duration::from_secs(3);
 /// the overlay is drawn into. It lives in an `IOSurface`, which an overlay window shows without a
 /// copy; the memory goes back to the OS on drop.
 pub struct Bitmap {
-    pub rect: Rect,
+    pub(crate) rect: Rect,
     surface: Retained<IOSurface>,
     base: NonNull<u8>,
     stride: usize,
+    len: usize,
     /// Locked for the CPU: from creation until a window shows it, and again while the overlay
     /// draws a change into it.
     locked: Cell<bool>,
@@ -72,7 +73,10 @@ unsafe impl Send for Bitmap {}
 impl Bitmap {
     /// A bitmap of `rect`'s size. The OS hands out zeroed pages on first touch.
     pub fn new(rect: Rect) -> Result<Self, Error> {
-        let (w, h) = (rect.width.max(1) as usize, rect.height.max(1) as usize);
+        if rect.is_empty() {
+            return Err(Error::new("an empty bitmap"));
+        }
+        let (w, h) = (rect.width as usize, rect.height as usize);
         let keys = unsafe {
             [
                 IOSurfacePropertyKeyWidth,
@@ -105,25 +109,32 @@ impl Bitmap {
                 surface.setAttachment_forKey(&*(&*srgb as *const CFType).cast::<AnyObject>(), key);
             }
         }
-        surface.lockWithOptions_seed(IOSurfaceLockOptions(0), std::ptr::null_mut());
         let stride = surface.bytesPerRow() as usize;
+        let len = stride
+            .checked_mul(h)
+            .filter(|&n| stride >= w * 4 && n <= surface.allocationSize().max(0) as usize)
+            .ok_or_else(|| Error::new("invalid IOSurface row layout"))?;
+        if surface.lockWithOptions_seed(IOSurfaceLockOptions(0), std::ptr::null_mut()) != 0 {
+            return Err(Error::new("cannot lock the IOSurface"));
+        }
         let base = surface.baseAddress().cast::<u8>();
         Ok(Bitmap {
             rect,
             surface,
             base,
             stride,
+            len,
             locked: Cell::new(true),
         })
     }
 
-    fn len(&self) -> usize {
-        self.stride * self.rect.height.max(0) as usize
+    pub fn rect(&self) -> Rect {
+        self.rect
     }
 
     pub fn view(&self) -> BgrxView<'_> {
         // SAFETY: the surface is `stride * height` bytes at `base` and lives as long as `self`.
-        let data = unsafe { std::slice::from_raw_parts(self.base.as_ptr(), self.len()) };
+        let data = unsafe { std::slice::from_raw_parts(self.base.as_ptr(), self.len) };
         BgrxView {
             width: self.rect.width as u32,
             height: self.rect.height as u32,
@@ -134,7 +145,7 @@ impl Bitmap {
 
     pub fn view_mut(&mut self) -> BgrxMut<'_> {
         // SAFETY: as in `view`; `&mut self` makes the borrow unique.
-        let data = unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr(), self.len()) };
+        let data = unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr(), self.len) };
         BgrxMut {
             width: self.rect.width as u32,
             height: self.rect.height as u32,
@@ -149,11 +160,18 @@ impl Bitmap {
     }
 
     /// Before the CPU draws into it.
-    pub(crate) fn lock(&self) {
-        if !self.locked.replace(true) {
-            self.surface
-                .lockWithOptions_seed(IOSurfaceLockOptions(0), std::ptr::null_mut());
+    pub(crate) fn lock(&self) -> Result<(), Error> {
+        if !self.locked.get() {
+            if self
+                .surface
+                .lockWithOptions_seed(IOSurfaceLockOptions(0), std::ptr::null_mut())
+                != 0
+            {
+                return Err(Error::new("cannot lock the IOSurface"));
+            }
+            self.locked.set(true);
         }
+        Ok(())
     }
 
     /// After the CPU drew into it: the change is there for the compositor.
@@ -184,20 +202,39 @@ struct Content(Retained<SCShareableContent>);
 // SAFETY: SCK's objects are immutable snapshots, safe to pass between threads.
 unsafe impl Send for Content {}
 
-static CONTENT: Mutex<Option<Content>> = Mutex::new(None);
+/// Asynchronous lookups may complete out of order. An older response cannot describe
+/// newly created previews and must never replace a newer snapshot.
+struct Cache<T> {
+    generation: u64,
+    content: Option<T>,
+}
 
-/// Shot's windows left out of every capture, by number: the preview cards.
-static EXCLUDED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+impl<T> Cache<T> {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            content: None,
+        }
+    }
 
-/// Leaves `windows` out of every capture, once the list of windows is fetched again: a card on
-/// screen must not end up in the next shot. `NSWindowSharingNone` is not enough, since recent
-/// macOS versions let ScreenCaptureKit capture such windows.
-pub(crate) fn exclude(windows: &[u32]) {
-    EXCLUDED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .extend_from_slice(windows);
-    refresh_displays();
+    fn invalidate(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.content = None;
+        self.generation
+    }
+
+    fn install(&mut self, generation: u64, content: T) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.content = Some(content);
+        true
+    }
+}
+
+fn cache() -> std::sync::MutexGuard<'static, Cache<Content>> {
+    static CONTENT: Mutex<Cache<Content>> = Mutex::new(Cache::new());
+    CONTENT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether Shot may capture the screen; asking does not prompt the user.
@@ -208,17 +245,18 @@ pub(crate) fn may_capture() -> bool {
 /// Fetches the list of displays and windows in the background, for the next capture; nothing
 /// without the right to capture (fetching it would ask the user).
 pub(crate) fn refresh_displays() {
+    let generation = cache().invalidate();
     if dev() || !may_capture() {
         return;
     }
-    fetch(|content| {
+    fetch(move |content| {
         if let Some(content) = content {
-            *CONTENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(content);
+            cache().install(generation, content);
         }
     });
 }
 
-fn fetch(done: impl Fn(Option<Content>) + 'static) {
+fn fetch(done: impl Fn(Option<Content>) + Send + Sync + 'static) {
     let block = RcBlock::new(move |content: *mut SCShareableContent, _: *mut NSError| {
         // SAFETY: SCK hands a valid object or null.
         let content = unsafe { Retained::retain(content) };
@@ -232,35 +270,85 @@ fn fetch(done: impl Fn(Option<Content>) + 'static) {
     };
 }
 
-/// The SCK display with `id` and the windows to leave out, from the list fetched ahead, else
-/// fetched now.
-fn display(id: u32) -> Result<(Retained<SCDisplay>, Retained<NSArray<SCWindow>>), Error> {
-    let find = |content: &Content| {
+/// Use the prefetched snapshot only when it accounts for every window to exclude.
+fn capture_filter(id: u32) -> Result<Retained<SCContentFilter>, Error> {
+    let mut excluded = super::preview::visible_windows();
+    excluded.extend(super::editor::private_windows());
+    excluded.extend(super::form::private_windows());
+    let find = |content: &Content, fresh: bool| {
         let displays = unsafe { content.0.displays() };
         let display = displays.iter().find(|d| unsafe { d.displayID() } == id)?;
-        let excluded = EXCLUDED.lock().unwrap_or_else(|e| e.into_inner());
-        let windows: Vec<Retained<SCWindow>> = unsafe { content.0.windows() }
+        // NSWindowSharingNone alone is insufficient on recent macOS versions.
+        let all = unsafe { content.0.windows() };
+        let windows: Option<Vec<Retained<SCWindow>>> = excluded
             .iter()
-            .filter(|w| excluded.contains(&unsafe { w.windowID() }))
+            .map(|&number| all.iter().find(|w| unsafe { w.windowID() } == number))
             .collect();
-        Some((display, NSArray::from_retained_slice(&windows)))
+        if let Some(windows) = windows {
+            return Some(unsafe {
+                SCContentFilter::initWithDisplay_excludingWindows(
+                    SCContentFilter::alloc(),
+                    &display,
+                    &NSArray::from_retained_slice(&windows),
+                )
+            });
+        }
+        if !fresh {
+            return None;
+        }
+        // Some versions omit non-shareable panels altogether. Exclude Shot itself
+        // instead, keeping ordinary Shot windows such as the editor in the picture.
+        // Cards, shadows and overlays all sit strictly above the status bar level.
+        let pid = std::process::id() as i32;
+        let own = unsafe { content.0.applications() }
+            .iter()
+            .find(|app| unsafe { app.processID() } == pid)?;
+        let keep: Vec<_> = all
+            .iter()
+            .filter(|w| unsafe {
+                w.windowLayer() <= objc2_app_kit::NSStatusWindowLevel
+                    && !excluded.contains(&w.windowID())
+                    && w.owningApplication()
+                        .is_some_and(|app| app.processID() == pid)
+            })
+            .collect();
+        Some(unsafe {
+            SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+                SCContentFilter::alloc(),
+                &display,
+                &NSArray::from_slice(&[&*own]),
+                &NSArray::from_retained_slice(&keep),
+            )
+        })
     };
-    if let Some(content) = CONTENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-        && let Some(d) = find(content)
-    {
-        return Ok(d);
-    }
+    let generation = {
+        let mut cache = cache();
+        if let Some(d) = cache.content.as_ref().and_then(|c| find(c, false)) {
+            return Ok(d);
+        }
+        cache.invalidate()
+    };
     let (tx, rx) = mpsc::sync_channel(1);
     fetch(move |content| {
         let _ = tx.send(content);
     });
-    let content = rx
-        .recv_timeout(PATIENCE)
-        .map_err(|_| Error::new("ScreenCaptureKit did not list the displays"))?
+    let content = receive(rx, PATIENCE, "ScreenCaptureKit did not list the displays")?
         .ok_or_else(|| Error::new("ScreenCaptureKit lists no displays"))?;
-    let found = find(&content);
-    *CONTENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(content);
-    found.ok_or_else(|| Error::new(format!("display {id} is not among the capturable ones")))
+    let found = find(&content, true).ok_or_else(|| {
+        Error::new(format!(
+            "ScreenCaptureKit cannot identify display {id} or exclude all private windows"
+        ))
+    })?;
+    if !cache().install(generation, content) {
+        return Err(Error::new("displays changed while preparing the capture"));
+    }
+    Ok(found)
+}
+
+// On timeout the receiver goes away. A later response is owned by the sender's
+// SendError and dropped there, even when it contains a whole display's pixels.
+fn receive<T>(rx: mpsc::Receiver<T>, timeout: Duration, error: &'static str) -> Result<T, Error> {
+    rx.recv_timeout(timeout).map_err(|_| Error::new(error))
 }
 
 /// With `SHOT_DEV`, synthetic frames stand in for the screen.
@@ -285,20 +373,13 @@ pub fn capture_rects(rects: &[Rect], _capture_blt: bool) -> Result<Vec<Bitmap>, 
                 .iter()
                 .find(|s| s.monitor.rect == *r)
                 .ok_or_else(|| Error::new("no screen at that place"))?;
-            let (display, excluded) = display(screen.display)?;
-            shoot(&display, &excluded, *r)
+            let filter = capture_filter(screen.display)?;
+            shoot(&filter, *r)
         })
         .collect()
 }
 
-fn shoot(display: &SCDisplay, excluded: &NSArray<SCWindow>, rect: Rect) -> Result<Bitmap, Error> {
-    let filter = unsafe {
-        SCContentFilter::initWithDisplay_excludingWindows(
-            SCContentFilter::alloc(),
-            display,
-            excluded,
-        )
-    };
+fn shoot(filter: &SCContentFilter, rect: Rect) -> Result<Bitmap, Error> {
     let config = unsafe { SCStreamConfiguration::new() };
     unsafe {
         config.setWidth(rect.width as usize);
@@ -308,86 +389,66 @@ fn shoot(display: &SCDisplay, excluded: &NSArray<SCWindow>, rect: Rect) -> Resul
         config.setCaptureResolution(SCCaptureResolutionType::Best);
         config.setColorSpaceName(kCGColorSpaceSRGB);
     }
-    let bitmap = Bitmap::new(rect)?;
-    let target = Target {
-        base: bitmap.base,
-        stride: bitmap.stride,
-        width: rect.width as usize,
-        height: rect.height as usize,
-    };
-    let (tx, rx) = mpsc::sync_channel::<Result<(), Error>>(1);
+    let (tx, rx) = mpsc::sync_channel(1);
     let block = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
-        // SAFETY: SCK hands valid objects or null; the bitmap outlives the wait below.
-        let result = match unsafe { sample.as_ref() } {
-            Some(sample) => unsafe { target.copy_from(sample) },
+        // SCK owns the sample for this callback. Allocate and populate our surface
+        // here, so no pointer into the waiting thread's memory crosses the timeout.
+        // SAFETY: SCK hands valid objects or null.
+        let result = autoreleasepool(|_| match unsafe { sample.as_ref() } {
+            Some(sample) => copy_frame(rect, sample),
             None => Err(Error::new(match unsafe { error.as_ref() } {
                 Some(e) => e.localizedDescription().to_string(),
                 None => "ScreenCaptureKit returned nothing".into(),
             })),
-        };
+        });
         let _ = tx.send(result);
     });
     unsafe {
         SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
-            &filter,
+            filter,
             &config,
             Some(&block),
         )
     };
-    match rx.recv_timeout(PATIENCE) {
-        Ok(result) => result.map(|()| bitmap),
-        // The answer may still come and write into the bitmap: keep it alive.
-        Err(_) => {
-            std::mem::forget(bitmap);
-            Err(Error::new("ScreenCaptureKit did not answer"))
-        }
-    }
+    receive(rx, PATIENCE, "ScreenCaptureKit did not answer")?
 }
 
-/// Where SCK's answer is copied: the pixels of a [`Bitmap`].
-#[derive(Clone, Copy)]
-struct Target {
-    base: NonNull<u8>,
-    stride: usize,
-    width: usize,
-    height: usize,
-}
-
-// SAFETY: it points into a bitmap the main thread does not touch until the copy is done.
-unsafe impl Send for Target {}
-
-impl Target {
-    /// # Safety
-    /// The bitmap must be alive and not used elsewhere.
-    unsafe fn copy_from(self, sample: &CMSampleBuffer) -> Result<(), Error> {
-        let buffer =
-            unsafe { sample.image_buffer() }.ok_or_else(|| Error::new("no image in the answer"))?;
-        let read_only = CVPixelBufferLockFlags::ReadOnly;
-        if unsafe { CVPixelBufferLockBaseAddress(&buffer, read_only) } != 0 {
-            return Err(Error::new("cannot read the captured image"));
-        }
-        let (w, h) = (
-            CVPixelBufferGetWidth(&buffer).min(self.width),
-            CVPixelBufferGetHeight(&buffer).min(self.height),
-        );
-        let (src, src_stride) = (
-            CVPixelBufferGetBaseAddress(&buffer).cast::<u8>(),
-            CVPixelBufferGetBytesPerRow(&buffer),
-        );
-        if !src.is_null() {
-            for y in 0..h {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        src.add(y * src_stride),
-                        self.base.as_ptr().add(y * self.stride),
-                        w * 4,
-                    )
-                };
-            }
-        }
-        unsafe { CVPixelBufferUnlockBaseAddress(&buffer, read_only) };
-        Ok(())
+fn copy_frame(rect: Rect, sample: &CMSampleBuffer) -> Result<Bitmap, Error> {
+    // SAFETY: SCK hands the callback a sample containing a pixel buffer.
+    let buffer =
+        unsafe { sample.image_buffer() }.ok_or_else(|| Error::new("no image in the answer"))?;
+    let (w, h) = (
+        CVPixelBufferGetWidth(&buffer),
+        CVPixelBufferGetHeight(&buffer),
+    );
+    if w != rect.width as usize
+        || h != rect.height as usize
+        || CVPixelBufferGetPixelFormatType(&buffer) != BGRA
+    {
+        return Err(Error::new("unexpected capture size or pixel format"));
     }
+    let mut bitmap = Bitmap::new(rect)?;
+    let read_only = CVPixelBufferLockFlags::ReadOnly;
+    if unsafe { CVPixelBufferLockBaseAddress(&buffer, read_only) } != 0 {
+        return Err(Error::new("cannot read the captured image"));
+    }
+    let src = CVPixelBufferGetBaseAddress(&buffer).cast::<u8>();
+    let src_stride = CVPixelBufferGetBytesPerRow(&buffer);
+    let valid = !src.is_null() && src_stride >= w * 4;
+    if valid {
+        let dst = bitmap.view_mut();
+        for (y, row) in dst.data.chunks_exact_mut(dst.stride).enumerate() {
+            // SAFETY: this is a locked packed BGRA buffer of w×h with a full row
+            // at each offset. The destination is a separate, newly allocated surface.
+            let pixels = unsafe { std::slice::from_raw_parts(src.add(y * src_stride), w * 4) };
+            row[..pixels.len()].copy_from_slice(pixels);
+        }
+    }
+    unsafe { CVPixelBufferUnlockBaseAddress(&buffer, read_only) };
+    if !valid {
+        return Err(Error::new("invalid capture row layout"));
+    }
+    Ok(bitmap)
 }
 
 /// A frame that is plainly not the screen: diagonal bands and a grid every 100 pixels.
@@ -404,4 +465,33 @@ fn synthetic(rect: Rect) -> Result<Bitmap, Error> {
         }
     }
     Ok(bitmap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn late_capture_is_released_by_the_callback() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(receive(rx, Duration::ZERO, "timed out").is_err());
+        let frame = Arc::new([0u8; 64]);
+        let observer = Arc::downgrade(&frame);
+        let _ = tx.send(frame);
+        assert!(observer.upgrade().is_none());
+    }
+
+    #[test]
+    fn newest_request_wins_even_if_the_earlier_one_finishes_last() {
+        let mut cache = Cache::new();
+        let first = cache.invalidate();
+        let second = cache.invalidate();
+        assert!(cache.install(second, "with previews"));
+        assert!(!cache.install(first, "old"));
+        assert_eq!(cache.content, Some("with previews"));
+        cache.invalidate();
+        assert!(cache.content.is_none());
+        assert!(!cache.install(second, "stale"));
+    }
 }

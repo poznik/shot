@@ -17,7 +17,9 @@ use shot_core::geom::Rect;
 use shot_core::image::BgrxMut;
 use shot_core::ui::{Input, Key, Mods};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -30,12 +32,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetForegroundWindow, GetWindowLongPtrW, HC_ACTION, HHOOK, HICON, IDC_ARROW,
     IsIconic, IsWindow, KBDLLHOOKSTRUCT, LLKHF_UP, LoadCursorW, PostMessageW, RegisterClassW,
     SC_KEYMENU, SIZE_MINIMIZED, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
-    WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -69,11 +71,17 @@ pub enum FormEvent {
 /// Owns the window's model; gets every event of its window. After [`Input::Resize`] — also the
 /// first event — the back buffer is new and has to be drawn whole.
 pub trait FormHandler {
+    /// Ask the compositor to exclude captured content before drawing the first frame.
+    fn private(&self) -> bool {
+        false
+    }
+
     fn event(&mut self, window: &mut FormWindow, event: FormEvent);
 }
 
 /// What the window procedure changes, also while the handler holds the window.
 struct Flags {
+    private: bool,
     busy: Cell<bool>,
     pending: RefCell<VecDeque<FormEvent>>,
     /// A paint or a resize came while the handler ran.
@@ -206,9 +214,16 @@ impl FormWindow {
                 None,
             )?
         };
+        let private = handler.private();
+        if private && let Err(e) = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }
+        {
+            let _ = unsafe { DestroyWindow(hwnd) };
+            return Err(e);
+        }
         set_dark_frame(hwnd, dark);
         let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
         let flags = Rc::new(Flags {
+            private,
             busy: Cell::new(false),
             pending: RefCell::new(VecDeque::new()),
             repaint: Cell::new(false),
@@ -254,6 +269,38 @@ impl FormWindow {
 
     pub fn scale(&self) -> f32 {
         self.flags.scale.get()
+    }
+
+    /// Largest client rectangle whose title and frame also fit the monitor's work area.
+    pub fn client_area(work: Rect, scale: f32) -> Rect {
+        let mut frame = RECT::default();
+        let dpi = (scale * 96.0).round() as u32;
+        if unsafe { AdjustWindowRectExForDpi(&mut frame, STYLE, false, WINDOW_EX_STYLE(0), dpi) }
+            .is_err()
+        {
+            return work;
+        }
+        Rect::new(
+            work.x - frame.left,
+            work.y - frame.top,
+            work.width - (frame.right - frame.left),
+            work.height - (frame.bottom - frame.top),
+        )
+    }
+
+    /// Use the actual window monitor even after a keyboard move or a DPI change.
+    pub fn available_client(&self) -> Option<Rect> {
+        let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            return None;
+        }
+        let r = info.rcWork;
+        let work = Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+        Some(Self::client_area(work, self.scale()))
     }
 
     /// Resizes the client area, keeping the window's top-left corner; [`Input::Resize`] follows
@@ -597,6 +644,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
                 if let Some(key) = key_of(wp.0 as u32) {
+                    if flags.private && lp.0 & (1 << 30) != 0 && crate::ocr::repeated_action(key) {
+                        return LRESULT(0);
+                    }
                     send(Input::Key { key, mods: mods() });
                 }
                 LRESULT(0)

@@ -18,7 +18,7 @@ pub const PICK_FOLDER: &str = "--pick-folder";
 /// after it closes — ~6 MB of the shell on Windows (WIN-011), ~3 MB on macOS (MAC-006) — and
 /// leaves with that one.
 pub struct FolderPick {
-    owner: FormRef,
+    owner: Option<FormRef>,
     result: Receiver<Option<PathBuf>>,
 }
 
@@ -26,10 +26,22 @@ impl FolderPick {
     /// Shows the dialog over `owner`, starting in `start`; `notifier` wakes the loop when it
     /// closes.
     pub fn start(owner: FormRef, start: &Path, notifier: Notifier) -> Option<Self> {
+        Self::launch(Some(owner), start, notifier)
+    }
+
+    pub fn for_capture(start: &Path, notifier: Notifier) -> Option<Self> {
+        Self::launch(None, start, notifier)
+    }
+
+    fn launch(owner: Option<FormRef>, start: &Path, notifier: Notifier) -> Option<Self> {
         let exe = std::env::current_exe().ok()?;
         let child = Command::new(exe)
             .arg(PICK_FOLDER)
-            .arg(owner.raw().to_string())
+            .arg(
+                owner
+                    .map(|owner| owner.raw().to_string())
+                    .unwrap_or_default(),
+            )
             .arg(start)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -64,7 +76,9 @@ impl FolderPick {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => None,
         };
-        self.owner.enable();
+        if let Some(owner) = self.owner {
+            owner.enable();
+        }
         Some(chosen)
     }
 }

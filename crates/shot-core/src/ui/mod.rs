@@ -4,6 +4,7 @@
 
 mod form;
 pub mod permission;
+pub mod recognition;
 pub mod settings;
 pub mod welcome;
 mod widgets;

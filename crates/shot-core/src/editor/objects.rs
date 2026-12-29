@@ -4,6 +4,7 @@
 
 use std::ops::{Add, Mul, Sub};
 
+use super::Caption;
 use crate::text::{self, Weight};
 use crate::theme::Color;
 
@@ -218,7 +219,7 @@ pub fn next_counter(objects: &[Object], counting: Counting) -> u32 {
         + 1
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     Line {
         a: Pt,
@@ -234,6 +235,11 @@ pub enum Shape {
         a: Pt,
         b: Pt,
     },
+    /// Opaque pixel-aligned area, with the right and bottom edges exclusive.
+    Redact {
+        a: Pt,
+        b: Pt,
+    },
     /// Inscribed in the drag rect.
     Ellipse {
         a: Pt,
@@ -244,9 +250,10 @@ pub enum Shape {
         counting: Counting,
         n: u32,
     },
+    Text(Caption),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Object {
     pub shape: Shape,
     /// Index into [`SWATCHES`].
@@ -316,6 +323,8 @@ impl Object {
     pub fn bounds(&self, k: f32) -> Bounds {
         let s = self.sizes(k);
         match self.shape {
+            Shape::Redact { a, b } => Bounds::of(a, b),
+            Shape::Text(ref caption) => caption.bounds(k).inflate(caption.margin(k)),
             Shape::Line { a, b } => Bounds::of(a, b).inflate(s.stroke / 2.0 + s.halo),
             Shape::Arrow { a, b } => {
                 Bounds::of(a, b).inflate(s.head / 2.0 + s.stroke / 4.0 + s.halo)
@@ -337,6 +346,14 @@ impl Object {
         let s = self.sizes(k);
         let reach = s.stroke / 2.0 + s.halo + slack;
         match self.shape {
+            Shape::Redact { a, b } => {
+                let area = Bounds::of(a, b).inflate(slack);
+                (area.min.x..=area.max.x).contains(&p.x) && (area.min.y..=area.max.y).contains(&p.y)
+            }
+            Shape::Text(ref caption) => {
+                let area = caption.bounds(k).inflate(slack);
+                (area.min.x..=area.max.x).contains(&p.x) && (area.min.y..=area.max.y).contains(&p.y)
+            }
             Shape::Line { a, b } => segment_distance(p, a, b) <= reach,
             Shape::Arrow { a, b } => {
                 let Some(outline) = arrow_outline(a, b, s.stroke, s.head) else {
@@ -419,9 +436,14 @@ impl Object {
     /// The handles of the selected object and where they are. A counter has none: its size
     /// comes from the width.
     pub fn handles(&self) -> Vec<(Handle, Pt)> {
+        self.handles_at(1.0)
+    }
+
+    pub(super) fn handles_at(&self, k: f32) -> Vec<(Handle, Pt)> {
         match self.shape {
+            Shape::Text(ref caption) => vec![(Handle(4), caption.bounds(k).max)],
             Shape::Line { a, b } | Shape::Arrow { a, b } => vec![(Handle(0), a), (Handle(1), b)],
-            Shape::Rect { a, b } | Shape::Ellipse { a, b } => {
+            Shape::Rect { a, b } | Shape::Ellipse { a, b } | Shape::Redact { a, b } => {
                 let r = Bounds::of(a, b);
                 let c = r.center();
                 let (l, t, rr, bb) = (r.min.x, r.min.y, r.max.x, r.max.y);
@@ -469,7 +491,16 @@ impl Object {
 
     /// The object as `original` with handle `h` dragged to `to`.
     pub fn drag_handle(&mut self, original: &Object, h: Handle, to: Pt) {
+        self.drag_handle_at(original, h, to, 1.0);
+    }
+
+    pub(super) fn drag_handle_at(&mut self, original: &Object, h: Handle, to: Pt, k: f32) {
         self.shape = match original.shape {
+            Shape::Text(ref caption) => {
+                let mut resized = caption.clone();
+                resized.resize(to, k);
+                Shape::Text(resized)
+            }
             Shape::Line { b, .. } if h.0 == 0 => Shape::Line { a: to, b },
             Shape::Line { a, .. } => Shape::Line { a, b: to },
             Shape::Arrow { b, .. } if h.0 == 0 => Shape::Arrow { a: to, b },
@@ -478,11 +509,20 @@ impl Object {
                 let (a, b) = drag_box(a, b, h, to);
                 Shape::Rect { a, b }
             }
+            Shape::Redact { a, b } => {
+                let (x, y) = drag_box(a, b, h, Pt::new(to.x.round(), to.y.round()));
+                // A collapsed handle must never silently erase the whole covering.
+                if x.x == y.x || x.y == y.y {
+                    Shape::Redact { a, b }
+                } else {
+                    Shape::Redact { a: x, b: y }
+                }
+            }
             Shape::Ellipse { a, b } => {
                 let (a, b) = drag_box(a, b, h, to);
                 Shape::Ellipse { a, b }
             }
-            shape @ Shape::Counter { .. } => shape,
+            Shape::Counter { .. } => original.shape.clone(),
         };
     }
 
@@ -492,11 +532,13 @@ impl Object {
             Shape::Line { a, b }
             | Shape::Arrow { a, b }
             | Shape::Rect { a, b }
+            | Shape::Redact { a, b }
             | Shape::Ellipse { a, b } => {
                 *a = *a + d;
                 *b = *b + d;
             }
             Shape::Counter { at, .. } => *at = *at + d,
+            Shape::Text(caption) => caption.at = caption.at + d,
         }
     }
 
@@ -507,7 +549,7 @@ impl Object {
             Shape::Rect { a, b } | Shape::Ellipse { a, b } => {
                 (a.x - b.x).abs() < min || (a.y - b.y).abs() < min
             }
-            Shape::Counter { .. } => false,
+            Shape::Redact { .. } | Shape::Counter { .. } | Shape::Text(_) => false,
         }
     }
 }
@@ -655,7 +697,15 @@ mod tests {
         let s = o.sizes(2.0);
         assert_eq!((s.stroke, s.head, s.halo), (8.0, 44.0, 2.0));
         for (w, head) in [(Width::S, 16.0), (Width::M, 22.0), (Width::L, 34.0)] {
-            assert_eq!(Object { width: w, ..o }.sizes(1.0).head, head);
+            assert_eq!(
+                Object {
+                    width: w,
+                    ..o.clone()
+                }
+                .sizes(1.0)
+                .head,
+                head
+            );
         }
     }
 
@@ -760,7 +810,7 @@ mod tests {
             a: Pt::new(10.0, 10.0),
             b: Pt::new(110.0, 60.0),
         });
-        let original = rect;
+        let original = rect.clone();
         assert_eq!(rect.handles().len(), 8);
         assert_eq!(rect.handles()[3].1, Pt::new(110.0, 35.0));
         // The right edge's midpoint moves only the right edge.
@@ -788,7 +838,7 @@ mod tests {
             a: Pt::new(0.0, 0.0),
             b: Pt::new(10.0, 10.0),
         });
-        let original = arrow;
+        let original = arrow.clone();
         arrow.drag_handle(&original, Handle(1), Pt::new(20.0, 0.0));
         assert_eq!(
             arrow.shape,

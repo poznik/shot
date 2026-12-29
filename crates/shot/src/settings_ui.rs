@@ -28,6 +28,10 @@ trait Model {
     fn draw(&mut self, dst: &mut BgrxMut);
     fn closed(&self) -> bool;
     fn recording(&self) -> bool;
+    /// Only forms that adapt their layout need to query an open window's monitor.
+    fn fit(&mut self, _scale: f32, _available: impl FnOnce() -> Option<Rect>) -> Option<Rect> {
+        None
+    }
 }
 
 impl Model for SettingsWindow {
@@ -64,6 +68,11 @@ impl Model for Welcome {
     fn recording(&self) -> bool {
         false
     }
+    fn fit(&mut self, scale: f32, available: impl FnOnce() -> Option<Rect>) -> Option<Rect> {
+        let area = available().filter(|r| !r.is_empty())?;
+        self.fit_to(scale, (area.width as u32, area.height as u32));
+        Some(area)
+    }
 }
 
 impl Model for Permission {
@@ -95,6 +104,12 @@ struct Handler<M> {
 impl<M: Model> FormHandler for Handler<M> {
     fn event(&mut self, window: &mut FormWindow, event: FormEvent) {
         let mut model = self.model.borrow_mut();
+        if matches!(
+            event,
+            FormEvent::Input(Input::Resize { .. }) | FormEvent::Refresh
+        ) {
+            model.fit(window.scale(), || window.available_client());
+        }
         let changed = match event {
             FormEvent::Input(input) => model.event(input),
             FormEvent::Refresh => true,
@@ -136,9 +151,13 @@ fn open<M: Model + 'static>(
     let (x, y) = sys::cursor_pos();
     let cursor = Point::new(x, y);
     let monitor = monitors.iter().min_by_key(|m| m.rect.distance_sq(cursor))?;
-    let model = make(monitor.scale);
+    let mut model = make(monitor.scale);
+    let work = model
+        .fit(monitor.scale, || {
+            Some(FormWindow::client_area(monitor.work, monitor.scale))
+        })
+        .unwrap_or(monitor.work);
     let (w, h) = model.content_size();
-    let work = monitor.work;
     let client = Rect::new(
         work.x + (work.width - w as i32) / 2,
         work.y + (work.height - h as i32) / 2,
@@ -199,10 +218,11 @@ impl SettingsUi {
     }
 
     /// Shows `values` if they changed.
-    pub fn update(&self, values: Values) {
+    pub fn update(&self, values: Values, issue: Option<&'static str>) {
         let mut model = self.model.borrow_mut();
-        if model.values() != &values {
+        if model.set_issue(issue) || model.values() != &values {
             model.set_values(values);
+            drop(model);
             self.window.refresh();
         }
     }
@@ -225,11 +245,29 @@ pub struct WelcomeUi {
 }
 
 impl WelcomeUi {
-    pub fn open(hotkey: Hotkey, dark: bool, follow_system: bool) -> Option<Self> {
+    pub fn open(values: Values, dark: bool, follow_system: bool) -> Option<Self> {
         let (model, window) = open("welcome", WELCOME_TITLE, dark, follow_system, |scale| {
-            Welcome::new(hotkey, OS, scale, dark)
+            let mut welcome = Welcome::new(values.hotkey, OS, scale, dark);
+            Self::set_capture(&mut welcome, &values);
+            welcome
         })?;
         Some(WelcomeUi { model, window })
+    }
+
+    fn set_capture(model: &mut Welcome, values: &Values) -> bool {
+        model.set_capture(
+            values.hotkey,
+            values.hotkey_works,
+            values.destination,
+            &values.folder,
+        )
+    }
+
+    pub fn update(&self, values: Values) {
+        let changed = Self::set_capture(&mut self.model.borrow_mut(), &values);
+        if changed && self.window.is_open() {
+            self.window.refresh();
+        }
     }
 
     pub fn window(&self) -> FormRef {

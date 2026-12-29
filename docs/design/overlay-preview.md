@@ -15,7 +15,7 @@ physical px.
 2. Dim: `overlay.dim` over everything outside the target rect, drawn as 4 strips.
 3. Frame and halo, outside the target rect.
 4. Key hint bar.
-5. Size label.
+5. Optional magnifier and size label.
 6. Crosshair. The system cursor is hidden over the overlay.
 
 The target rect is the hovered window (state A) or the dragged area (state B). There is always a
@@ -47,8 +47,19 @@ image is cut from the frozen frame.
 |---|---|
 | Click | Capture the hovered window |
 | Drag | Capture the area |
+| `M` | Toggle the magnifier for the current capture, before or during a drag |
 | `Space` | Capture every monitor, one file each; the clipboard gets the monitor under the cursor |
 | `Esc`, right click | Cancel |
+
+### Capture modes
+
+The hotkey retains quick capture. Edit first, Before and text recognition always show
+a mode-specific hint. Space selects only the display under the cursor in those modes.
+Repeat and After bypass the overlay only for a matching set of display identities,
+bounds, scales and primary display, checked again after capture. If the set changes,
+show the old rectangle inside the new bounds. Require a drag or a click inside that
+guide. Ignore Space and clicks elsewhere. A changed comparison starts with a new
+Before frame. An expired comparison cannot fall through to a regular capture.
 
 ### Geometry
 
@@ -61,27 +72,46 @@ image is cut from the frozen frame.
 | Crosshair halo | 1 px `overlay.crosshair-halo` around each arm (each arm is drawn as 10 × 3 halo, then 8 × 1 white) |
 | Size label | Height 20, padding 6 horizontal and 2 vertical, `radius.xs`, `overlay.label-bg` |
 | Size label text | `type.label`, tabular digits, `overlay.label-text`; text `W × H`, the `×` in `overlay.label-text-dim`, spaces around it |
+| Magnifier | 13 × 13 original pixels, each enlarged to a square of 8 logical px rounded to a whole device pixel |
+| Lens and grid | White inner and dark outer strokes of 1 px, grid lines of one physical pixel |
+| Center sample | Original color, framed on the outside by 1 px of the light theme accent and 1 px of white |
 | Key hint bar | Height 32, padding 14 horizontal and 8 vertical, `radius.md`, `overlay.label-bg` |
 | Key hint pairs | Key in `type.label` `overlay.label-text`, action in `type.caption` `overlay.label-text-dim`; 6 between key and action, 16 between pairs |
 
-Key hint content, in order: `Клик` окно · `Протянуть` область · `Space` весь экран · `Esc` отмена.
+The key hint reads `Клик` окно · `Протянуть` область · `Space` весь экран · `M` лупа · `Esc` отмена.
+
+### Magnifier
+
+- Each capture starts with the magnifier off. Pressing `M` toggles it once. Holding the key
+  has no further effect. The physical key also works on a Russian keyboard layout (`Ь`).
+- The center cell shows the exact pixel under the crosshair. During a drag it shows the
+  last included pixel at the moving corner of the area. Sampling reads the frozen frame
+  directly, before dimming and drawing the overlay. Beyond the display edge the grid
+  continues over a dark background.
+- Switching the lens on or off preserves the pressed point, target and capture gesture.
 
 ### Placement
 
 - Size label: top-left at hot spot + (16, 16). If its right edge would come closer than 8 px to
   the monitor's right edge, place it at `x = hot.x − 16 − width`. Same for the bottom edge:
   `y = hot.y − 16 − height`.
+- With the magnifier on, the size label sits 4 px below the lens, centered. The pair moves
+  as one. Prefer the bottom right quadrant, flip near edges and avoid the key hint. On small
+  screens the pair can slide along an edge and the cells can shrink to keep the cursor clear.
 - Key hint: centered horizontally in the cursor monitor's work area, bottom edge 24 px above the
   work-area bottom (above the taskbar or Dock).
 - When the hot spot comes within 96 px of the hint bar, the bar moves to 24 px below the
   work-area top. It moves back once the hot spot is farther than 96 px from the bottom position.
 - The key hint is shown for the first 5 captures, then never again (a counter in
-  `settings.toml`).
+  `settings.toml`). On a narrow display it scales down to fit. Hide it when the text would
+  fall below 75% scale or cover the magnifier.
 
 ### Several monitors
 
 - Every monitor gets the dim, and the frame where the target rect crosses it.
-- The crosshair, size label and key hint appear only on the monitor with the cursor.
+- The crosshair and key hint follow the cursor. The size label follows it too unless the
+  magnifier is on during a drag. Then the magnifier and size label stay with the selected
+  corner on the starting monitor, even when the pointer crosses to another display.
 
 ## Preview
 
@@ -110,17 +140,51 @@ Examples of the thumbnail rule:
 
 | State | Icon | Text | Color | Close button |
 |---|---|---|---|---|
+| Pending | `save`, `icon.secondary` | Сохранение… | `text.secondary` | On hover |
+| Clipboard failed, file ready | `alert`, `danger` | Файл записан, буфер недоступен | `danger` | Always |
 | Copied and saved | `check`, `success` | Скопировано и сохранено | `text.secondary` | On hover |
 | Clipboard only | `copy`, `icon.secondary` | Скопировано в буфер | `text.secondary` | On hover |
 | File only | `save`, `icon.secondary` | Сохранено в Pictures\Shot | `text.secondary` | On hover |
 | Save failed | `alert`, `danger` | Не сохранено: нет доступа к папке | `danger` | Always |
-| Hover | `edit`, `accent.text` | Открыть в редакторе | `accent.text` | Yes |
+| Hover | `edit`, `accent.text` | Открыть · потяните в чат | `accent.text` | Yes |
 
 - Hover: the card border becomes `border.strong`, the cursor becomes a hand, and the hide timer
   pauses.
-- Click on the card opens the editor and removes the card. Click on the close button removes the
-  card.
+- Opening the editor removes a regular card. A pin or a failed delivery stays available
+  after opening or dragging. Close always dismisses the card.
+- A click requires the same card and action at press and release. A drag must begin on
+  the image or open action. Reusing the window slot cannot transfer the gesture.
 - The file-only text names the actual folder, shortened from the left if it does not fit.
+
+Final success requires a positive result for each requested destination. A dismissed
+or evicted pending card keeps its thumbnail. With previews off, a file worker creates
+a thumbnail only when a requested destination fails. A clipboard-only failure can
+build it immediately. A failure restores a card without an expiry timer.
+If the PNG can still be encoded in memory, the card opens it for recovery.
+An early click opens the source once it is ready. An early drag
+starts once the file is ready if the mouse is still held. Otherwise the card asks the user
+to drag again. Keep the error visible on hover.
+
+While a source is available, failed destinations get a 34 px footer with recovery actions.
+`Сохранить`, `Скопировать снова` or `Повторить` retries only the failed destinations.
+`Другая папка` saves this capture once to another folder. Cancelling leaves the original
+choices available. Do not retry a write to the clipboard if the clipboard changed while the
+request was in flight. A successful retry starts a new three-second timer.
+
+### Pinned reference
+
+- A ready, successful card offers `Закрепить` on hover. The button occupies the lower
+  right of the thumbnail. A pinned card shows `Открепить` even without hover.
+- One pin reserves the top corner on the same side of the display. Its timer stops.
+  Opening the editor or dropping a file keeps the pin. Closing it releases the card.
+  Pinning a different card restarts the previous card's timeout.
+- The stack leaves space below the pin. If the screen is too short the newest card
+  can appear beside it. When a work area disappears, relocate visible cards and pending
+  or displaced recovery cards together. On a scale change, regenerate thumbnails from
+  the first thumbnail and leave room for retry buttons.
+- Exclude all preview windows and shadows from captures. On Windows require display
+  affinity before showing a preview. On macOS use the ScreenCaptureKit exclusion list.
+  A pinned reference is independent of the last-result recall setting.
 
 ### Placement and stack
 
@@ -135,7 +199,11 @@ No mockup shows the stack; this section is its only description.
 - When the next card would cross 16 px below the work-area top, the oldest card is removed.
 - A card keeps the corner it appeared in. When the corner changes while cards are shown, the
   new cards start a stack of their own in the other corner.
-- A full-screen capture of several monitors adds one card per file.
+- A full-screen capture of several monitors adds one card per file. A top-left badge shows
+  its one-based batch number and physical resolution, independent of display scale and
+  completion order. This label is separate from the thumbnail used in drags.
+- Keep displaced recovery cards in memory until a slot is available in their column. Defer
+  new captures while three or more recovery cards are waiting for space.
 
 ### Timing
 

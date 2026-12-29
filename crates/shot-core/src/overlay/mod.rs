@@ -1,5 +1,6 @@
 //! Capture overlay (DES-002, `docs/design/overlay-preview.md`): the frozen frame, the dim
-//! outside the target, the target's frame, the key hint, the size label and the crosshair.
+//! outside the target, the target's frame, the key hint, the optional magnifier, the size
+//! label and the crosshair.
 //!
 //! At the hotkey the platform builds a [`Selection`] from the monitors, the window list and the
 //! cursor, wraps it in an [`Overlay`] and draws every monitor once with [`Overlay::render`].

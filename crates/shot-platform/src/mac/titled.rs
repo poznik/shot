@@ -167,7 +167,6 @@ pub(super) fn window(
             .clone()
     });
     ns.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    watch_theme();
     Ok((Parts { ns, id, view, area }, layer))
 }
 
@@ -276,7 +275,7 @@ impl Surface {
 
     pub fn canvas(&mut self) -> Option<BgrxMut<'_>> {
         let back = self.back.as_mut()?;
-        back.lock();
+        back.lock().ok()?;
         Some(back.view_mut())
     }
 
@@ -322,7 +321,7 @@ pub(super) fn appearance(dark: bool, follow_system: bool) -> Option<Retained<NSA
 }
 
 /// Starts listening for the system theme, once; the windows that follow it are told.
-fn watch_theme() {
+pub(super) fn watch_theme() {
     if THEME_OBSERVER.with_borrow(Option::is_some) {
         return;
     }
@@ -330,6 +329,7 @@ fn watch_theme() {
         let dark = apps_use_dark_theme();
         editor::system_theme(dark);
         form::system_theme(dark);
+        super::pump::push_and_wake(super::pump::Event::Theme);
     });
     let observer = unsafe {
         NSDistributedNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(

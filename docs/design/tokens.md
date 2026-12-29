@@ -125,8 +125,8 @@ Inter, embedded: Regular 400 and Semi Bold 600, subset to Latin + Cyrillic. Trac
 | `type.headline` | 20 / 26 | 600 | Settings window title, first-run screen |
 
 Digits in the size label and in counters are tabular, so the label does not jitter while
-dragging. ab_glyph does no OpenType shaping: map the `tnum` glyphs by glyph ID or center each
-digit in a fixed advance.
+dragging. `tools/fonts.py` prepares the digit outlines and advances with Inter's `tnum`
+substitutions. The renderer reads the embedded tables and needs no OpenType parser.
 
 ## Spacing
 

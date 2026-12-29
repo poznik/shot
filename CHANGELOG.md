@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.4.0
+
+[Windows x64 · EXE](https://github.com/poznik/shot/releases/download/v2.4.0/Shot-2.4.0-windows-x64-setup.exe) · [macOS · Apple silicon + Intel · DMG](https://github.com/poznik/shot/releases/download/v2.4.0/Shot-2.4.0-macos.dmg) · [SHA-256](https://github.com/poznik/shot/releases/download/v2.4.0/SHA256SUMS.txt)
+
+### Что нового
+
+- **Надписи на снимке.** Нажмите `T` и щёлкните по снимку. Текст можно менять, двигать и растягивать за угол. Обводка и тень включаются независимо.
+- **Сначала правки.** Выберите этот режим в меню Shot **до съёмки**. Закройте данные сплошной плашкой (`H`) или обрежьте снимок (`C`). Оригинал остаётся в памяти, пока вы решаете, что отправить. Обычная горячая клавиша по-прежнему сразу использует выбранные назначения.
+- **Повтор и сравнение.** Снимите ту же область ещё раз или выберите «Снять „До“ для сравнения…». В течение пяти минут снимите «После», чтобы открыть оба кадра рядом.
+- **Распознавание текста.** Проверьте результат рядом с оригиналом и скопируйте все страницы одной командой. Shot использует Windows OCR или Apple Vision на устройстве.
+- **Превью и сохранение.** Закрепите снимок поверх окон, верните последний результат из меню или повторите неудавшуюся запись с карточки. `M` включает лупу при выделении. `Ctrl+Shift+S` на Windows и `⇧⌘S` на Mac сохраняют отдельный PNG.
+
+Ускорили обработку длинных надписей и сравнение снимков. Исправили ошибки на границах мониторов с разным масштабом и при записи PNG. Если исходный файл изменился в другой программе, Shot сохраняет правки отдельно.
+
+**Обновление.** Сохраните нужные правки и завершите Shot через меню значка. На Windows запустите установщик, на Mac замените Shot в «Программах». [Инструкция по установке](https://github.com/poznik/shot/blob/v2.4.0/README.md#установка)
+
+### What's new
+
+- **Editable captions.** Press `T` and click the shot. Edit, move or resize text and toggle the outline and shadow independently.
+- **Edit first.** Choose **Сначала правки…** from the Shot menu **before capture**. Cover sensitive details with an opaque block (`H`) or crop the image (`C`). The original stays in memory. The regular hotkey still sends the capture to your configured destinations immediately.
+- **Repeat and compare.** Capture the same area again or take a Before shot and an After shot within five minutes to open them side by side.
+- **On-device text recognition.** Review the result alongside the image and copy all pages in one step. Shot uses Windows OCR or Apple Vision.
+- **Preview and saving.** Pin a reference, reopen the last result or retry a failed save from the preview. Press `M` for the magnifier during selection. Use `Ctrl+Shift+S` on Windows or `⇧⌘S` on Mac to save a separate PNG.
+
+Long captions and image comparisons are faster. This release fixes selection across displays with different scale factors and improves PNG saving. If another app changes the original file, Shot saves your edits separately.
+
+**Updating.** Save any edits you want to keep and quit Shot from its menu. Run the installer on Windows or replace Shot in Applications on Mac. [Installation guide](https://github.com/poznik/shot/blob/v2.4.0/README.en.md#install)
+
 ## 2.3.0
 
 - Preview: drag a capture straight out of the preview card into a folder, onto the desktop or

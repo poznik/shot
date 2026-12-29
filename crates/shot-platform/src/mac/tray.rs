@@ -13,7 +13,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSData, NSSize, NSString};
 use shot_core::geom::Point;
-use shot_core::tray::{Command, Item};
+use shot_core::tray::{CaptureMode, Command, Item};
 
 use super::pump::{Event, push};
 use super::{Error, capture};
@@ -21,7 +21,7 @@ use super::{Error, capture};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayEvent {
     /// `Снять` chosen in the menu a moment ago.
-    Capture,
+    Capture(CaptureMode),
     /// A click on the icon: show the menu with [`Tray::menu`].
     Menu(Point),
     /// Shot was launched again.
@@ -187,8 +187,8 @@ impl Tray {
         let chosen = CHOSEN
             .take()
             .and_then(|i| commands.get(i as usize).copied());
-        if chosen == Some(Command::Capture) {
-            push(Event::Tray(TrayEvent::Capture));
+        if let Some(Command::Capture(mode)) = chosen {
+            push(Event::Tray(TrayEvent::Capture(mode)));
         }
         chosen
     }
@@ -222,8 +222,8 @@ fn dev_menu(items: &[Item], n: usize) -> Option<Command> {
     if !enabled {
         return None;
     }
-    if command == Command::Capture {
-        push(Event::Tray(TrayEvent::Capture));
+    if let Command::Capture(mode) = command {
+        push(Event::Tray(TrayEvent::Capture(mode)));
     }
     Some(command)
 }

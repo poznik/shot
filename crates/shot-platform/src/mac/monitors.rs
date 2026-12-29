@@ -11,6 +11,8 @@ use shot_core::geom::Rect;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Monitor {
+    /// Opaque display identity for this session only.
+    pub id: u64,
     pub rect: Rect,
     /// The part not covered by the menu bar and the Dock: where the preview goes.
     pub work: Rect,
@@ -98,15 +100,17 @@ pub(crate) fn screens() -> Vec<Screen> {
                 (frame.size.width * scale).round() as i32,
                 (frame.size.height * scale).round() as i32,
             );
+            let display = display_id(&screen);
             let mut s = Screen {
                 monitor: Monitor {
+                    id: u64::from(display),
                     rect,
                     work: rect,
                     scale: scale as f32,
                     primary: i == 0,
                 },
                 frame,
-                display: display_id(&screen),
+                display,
             };
             s.monitor.work = s.rect_to_pixels(screen.visibleFrame());
             s
@@ -132,6 +136,17 @@ pub fn monitors() -> Vec<Monitor> {
 
 /// The screen a point (bottom-left origin) is on, else the nearest.
 pub(crate) fn screen_at(screens: &[Screen], p: NSPoint) -> Option<&Screen> {
+    // At a shared edge both distances are zero. Pixel rectangles include the
+    // left/top and exclude the right/bottom, regardless of enumeration order.
+    if let Some(screen) = screens.iter().find(|s| {
+        let f = s.frame;
+        p.x >= f.origin.x
+            && p.x < f.origin.x + f.size.width
+            && p.y > f.origin.y
+            && p.y <= f.origin.y + f.size.height
+    }) {
+        return Some(screen);
+    }
     let distance = |s: &&Screen| {
         let f = s.frame;
         let dx = (f.origin.x - p.x)

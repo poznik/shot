@@ -5,8 +5,9 @@
 //! the virtual desktop, and `card-enter n`, `card-leave n`, `card-click n` for the mouse on the
 //! card in slot `n` (a click in its middle). Input to the newest editor window: `editor-down x y`,
 //! `editor-drag x y`, `editor-up x y` in pixels of its content, `editor-key code [mods]` with a
-//! macOS key code and modifiers `cmd`, `shift`, `alt`, `ctrl`, and `editor-close` for its close
-//! button. `settings` opens the settings window; input to the newest form window: `form-move x y`,
+//! macOS key code and modifiers `cmd`, `shift`, `alt`, `ctrl`, `editor-text Hello!` for a short
+//! run of printable characters and `editor-close` for its close button. `settings` opens the
+//! settings window; input to the newest form window: `form-move x y`,
 //! `form-click x y`, `form-key code [mods]` (down and up), `form-close`; the folder dialog, in a
 //! process of its own, takes `folder-choose` for the folder it shows and `folder-cancel`.
 //! `menu n` chooses the `n`-th command of the menu-bar menu, which goes to stderr instead of the
@@ -94,6 +95,9 @@ pub(crate) fn listen() {
                 PENDING.set(Some((t, what)));
                 push_and_wake(event);
             }
+            None if command.trim_start().starts_with("editor-text") => {
+                eprintln!("dev: editor-text rejected")
+            }
             None => eprintln!("dev: what is {command:?}?"),
         }
     });
@@ -150,6 +154,22 @@ fn parse(command: &str) -> Option<(&'static str, Event)> {
                 "editor-key",
                 key(Target::Editor, NSEventType::KeyDown, code, flags)?,
             )
+        }
+        "editor-text" => {
+            let text = command.strip_prefix("editor-text ")?;
+            if text.is_empty() || text.len() > 256 {
+                return None;
+            }
+            // A physical key with no shortcut. The handler uses the event's
+            // characters only if the editor actually has an active caret.
+            let event = key_event(
+                Target::Editor,
+                NSEventType::KeyDown,
+                0x1B,
+                NSEventModifierFlags(0),
+                &NSString::from_str(text),
+            )?;
+            ("editor-text", event)
         }
         "editor-close" => {
             editor::press_close();
@@ -266,10 +286,19 @@ fn mouse(target: Target, kind: NSEventType, at: Point) -> Option<Event> {
 
 /// Key `code` going down or up, `kind`, in the newest `target` window.
 fn key(target: Target, kind: NSEventType, code: u16, flags: NSEventModifierFlags) -> Option<Event> {
+    key_event(target, kind, code, flags, &NSString::new())
+}
+
+fn key_event(
+    target: Target,
+    kind: NSEventType,
+    code: u16,
+    flags: NSEventModifierFlags,
+    text: &NSString,
+) -> Option<Event> {
     let number = target.front()?;
-    let none = NSString::new();
     deliver(target, NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-        kind, NSPoint::ZERO, flags, 0.0, number, None, &none, &none, false, code,
+        kind, NSPoint::ZERO, flags, 0.0, number, None, text, text, false, code,
     ))
 }
 

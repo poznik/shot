@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use shot_core::draw::{self, Area};
-use shot_core::editor::{Editor, Input, Key, Open};
+use shot_core::editor::{Editor, Input, Key, Open, objects::Pt, view::View};
 use shot_core::geom::{Point, Rect};
 use shot_core::hotkey::{Hotkey, Os};
 use shot_core::image::{BgrxMut, BgrxView, Compression, encode_png};
@@ -260,7 +260,7 @@ fn desktop() -> (Pixmap, Spots) {
         ("Write the changelog", true),
         ("Build for Windows and macOS", true),
         ("Record the README animation", false),
-        ("Tag v1.0.0", false),
+        (concat!("Tag v", env!("CARGO_PKG_VERSION")), false),
         ("Publish the release", false),
     ];
     for (i, (item, done)) in items.iter().enumerate() {
@@ -483,8 +483,7 @@ struct EditorShot {
     editor: Editor,
     at: (f32, f32),
     size: (u32, u32),
-    /// Image px to window px: where the image's top-left corner is.
-    image: (f32, f32),
+    view: View,
     now: Instant,
 }
 
@@ -497,10 +496,8 @@ impl EditorShot {
 
     /// Desktop px of the capture to window px.
     fn to_window(&self, capture: Rect, (x, y): (f32, f32)) -> (f32, f32) {
-        (
-            self.image.0 + x - capture.x as f32,
-            self.image.1 + y - capture.y as f32,
-        )
+        self.view
+            .to_window(Pt::new(x - capture.x as f32, y - capture.y as f32))
     }
 
     fn compose(&self, desk: &Pixmap, cursor: (f32, f32), cross: bool) -> Pixmap {
@@ -625,13 +622,14 @@ fn main() {
         data: image.data(),
     };
     let palette = Palette::of(false);
-    let card = Card::new(
+    let mut card = Card::new(
         &view,
         1.0,
         Status::CopiedAndSaved,
-        Some("Открыть в редакторе"),
+        Some("Открыть · потяните в чат"),
     )
     .unwrap();
+    card.pin = Some(false);
     let g = &card.geometry;
     let card_at = (
         W as i32 - g.width - 16,
@@ -667,7 +665,7 @@ fn main() {
     }
 
     // A click opens the editor; mark the chart up.
-    let size = (880, 440);
+    let size = (960, 492);
     let open = Open {
         image: image.clone(),
         image_scale: 1.0,
@@ -682,16 +680,13 @@ fn main() {
     let now = Instant::now();
     let mut editor = Editor::new(open, now);
     editor.take_damage();
-    let fit = |room: u32, len: i32| ((room as i32 - len) / 2) as f32;
-    let image_at = (
-        24.0 + fit(size.0 - 48, capture.width),
-        68.0 + fit(size.1 - 92, capture.height),
-    );
+    let view = View::new((image.width(), image.height()), size, 1.0);
+    assert_eq!(view.zoom(), editor.zoom());
     let mut ed = EditorShot {
         editor,
-        at: (72.0, 66.0),
+        at: (32.0, 42.0),
         size,
-        image: image_at,
+        view,
         now,
     };
     let mut cursor = (440.0, 260.0);
@@ -743,7 +738,7 @@ fn main() {
     key(&mut ed, 'a');
     let bar = spots.tallest_bar;
     let (a, b) = (
-        ed.to_window(capture, (bar.0 - 150.0, bar.1 - 30.0)),
+        ed.to_window(capture, (bar.0 - 150.0, bar.1 - 22.0)),
         ed.to_window(capture, (bar.0 - 10.0, bar.1 - 6.0)),
     );
     drag(&mut ed, &mut film, &mut cursor, a, b, 500);
@@ -751,8 +746,8 @@ fn main() {
     key(&mut ed, 'r');
     let (rx, ry, rw, rh) = spots.revenue;
     let (a, b) = (
-        ed.to_window(capture, (rx - 6.0, ry - 6.0)),
-        ed.to_window(capture, (rx + rw + 6.0, ry + rh + 6.0)),
+        ed.to_window(capture, (rx - 3.0, ry - 3.0)),
+        ed.to_window(capture, (rx + rw + 3.0, ry + rh + 3.0)),
     );
     drag(&mut ed, &mut film, &mut cursor, a, b, 500);
 
@@ -780,6 +775,33 @@ fn main() {
         film.frame(ed.compose(&desk, c, true).data(), 400);
         cursor = c;
     }
+    key(&mut ed, 't');
+    let caption = ed.to_window(capture, (bar.0 - 294.0, bar.1 - 12.0));
+    for m in path(cursor, caption, 8) {
+        ed.handle(Input::Move {
+            x: m.0,
+            y: m.1,
+            shift: false,
+        });
+        film.frame(ed.compose(&desk, m, true).data(), STEP);
+    }
+    let (x, y) = caption;
+    ed.handle(Input::Down { x, y, shift: false });
+    ed.handle(Input::Up { x, y, shift: false });
+    assert!(ed.editor.typing());
+    for c in "Peak sales".chars() {
+        ed.editor.insert_text(c.encode_utf8(&mut [0; 4]), ed.now);
+        ed.now += Duration::from_millis(80);
+        film.frame(ed.compose(&desk, caption, false).data(), 80);
+    }
+    ed.handle(Input::Key {
+        key: Key::Enter,
+        ctrl: false,
+        shift: false,
+    });
+    assert_eq!(ed.editor.objects().len(), 5);
+    key(&mut ed, 'v');
+    cursor = caption;
     let rest = (150.0, 380.0);
     for m in path(cursor, rest, 8) {
         ed.handle(Input::Move {

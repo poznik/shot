@@ -17,7 +17,7 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSAppearanceCustomization, NSEvent, NSEventModifierFlags, NSEventType, NSWindow,
-    NSWindowStyleMask,
+    NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use shot_core::geom::{Point, Rect};
@@ -46,12 +46,18 @@ pub enum FormEvent {
 /// Owns the window's model; gets every event of its window. After [`Input::Resize`] — also the
 /// first event — the back buffer is new and has to be drawn whole.
 pub trait FormHandler {
+    /// Exclude captured content from subsequent captures, including during event dispatch.
+    fn private(&self) -> bool {
+        false
+    }
+
     fn event(&mut self, window: &mut FormWindow, event: FormEvent);
 }
 
 /// An open window, by its window number.
 struct Entry {
     parts: Parts,
+    private: bool,
     flags: Rc<Flags>,
     /// The pump's key that has the handler redraw.
     refresh: isize,
@@ -168,6 +174,16 @@ pub(super) fn note(id: isize, note: Note) -> bool {
     true
 }
 
+pub(super) fn private_windows() -> Vec<u32> {
+    FORMS.with_borrow(|forms| {
+        forms
+            .iter()
+            .filter(|e| e.private)
+            .map(|e| e.parts.id as u32)
+            .collect()
+    })
+}
+
 pub(super) fn any_open() -> bool {
     FORMS.with_borrow(|list| !list.is_empty())
 }
@@ -186,6 +202,41 @@ pub(super) fn system_theme(dark: bool) {
 }
 
 impl FormWindow {
+    fn style() -> NSWindowStyleMask {
+        NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable
+    }
+
+    /// Largest client rectangle whose title and frame also fit the monitor's work area.
+    pub fn client_area(work: Rect, scale: f32) -> Rect {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return work;
+        };
+        let scale = f64::from(scale);
+        let size = NSSize::new(
+            f64::from(work.width) / scale,
+            f64::from(work.height) / scale,
+        );
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), size);
+        let client = NSWindow::contentRectForFrameRect_styleMask(frame, Self::style(), mtm);
+        let top = size.height - client.origin.y - client.size.height;
+        Rect::new(
+            work.x + (client.origin.x * scale).ceil() as i32,
+            work.y + (top * scale).ceil() as i32,
+            (client.size.width * scale).floor() as i32,
+            (client.size.height * scale).floor() as i32,
+        )
+    }
+
+    /// Use this window's screen, which may no longer be the one under the cursor.
+    pub fn available_client(&self) -> Option<Rect> {
+        let screen = self.ns.screen()?;
+        let current = screens().into_iter().find(|s| s.frame == screen.frame())?;
+        Some(Self::client_area(
+            current.monitor.work,
+            current.monitor.scale,
+        ))
+    }
+
     /// Opens a window titled `title` whose content is `client` (physical px of the virtual
     /// desktop, on a screen at `scale`), and hands it to `handler`, which draws it before it is
     /// shown.
@@ -202,18 +253,19 @@ impl FormWindow {
         let screen = (screens().into_iter())
             .min_by_key(|s| s.monitor.rect.distance_sq(middle))
             .ok_or_else(|| Error::new("no screen"))?;
-        let style = NSWindowStyleMask::Titled
-            | NSWindowStyleMask::Closable
-            | NSWindowStyleMask::Miniaturizable;
         let (parts, layer) = titled::window(
             mtm,
             screen.rect_to_points(client),
-            style,
+            Self::style(),
             title,
             dark,
             follow_system,
         )?;
         let (id, ns) = (parts.id, parts.ns.clone());
+        let private = handler.private();
+        if private {
+            ns.setSharingType(NSWindowSharingType::None);
+        }
         let flags = Rc::new(Flags {
             pending: RefCell::new(VecDeque::new()),
             resize: Cell::new(false),
@@ -235,6 +287,7 @@ impl FormWindow {
         FORMS.with_borrow_mut(|list| {
             list.push(Entry {
                 parts,
+                private,
                 flags,
                 refresh,
                 host: Some(Box::new(Host { window, handler })),
@@ -409,9 +462,14 @@ fn key_of(code: u16) -> Option<Key> {
 /// to the title bar.
 pub(crate) fn intercept(event: &NSEvent) -> Intercepted {
     let id = event.windowNumber();
-    let Some((view, area, flags)) = FORMS.with_borrow(|list| {
+    let Some((view, area, flags, private)) = FORMS.with_borrow(|list| {
         let e = list.iter().find(|e| e.parts.id == id && id > 0)?;
-        Some((e.parts.view.clone(), e.parts.area.clone(), e.flags.clone()))
+        Some((
+            e.parts.view.clone(),
+            e.parts.area.clone(),
+            e.flags.clone(),
+            e.private,
+        ))
     }) else {
         return Intercepted::Pass;
     };
@@ -460,6 +518,10 @@ pub(crate) fn intercept(event: &NSEvent) -> Intercepted {
         }
         NSEventType::KeyDown => {
             let code = event.keyCode();
+            if private && event.isARepeat() && key_of(code).is_some_and(crate::ocr::repeated_action)
+            {
+                return Intercepted::Swallow;
+            }
             let only_cmd = Mods {
                 meta: true,
                 ..Mods::default()

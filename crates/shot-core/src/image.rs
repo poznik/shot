@@ -95,13 +95,24 @@ pub fn encode_png<W: Write>(
     dpi: Option<f32>,
 ) -> io::Result<()> {
     write_png(img.width, img.height, out, compression, dpi, |y, rgb| {
-        for (dst, src) in rgb
-            .as_chunks_mut::<3>()
-            .0
-            .iter_mut()
-            .zip(img.row(y).as_chunks::<4>().0)
-        {
-            *dst = [src[2], src[1], src[0]];
+        // Reuse the unchanged parts of the previous scanline, including
+        // backgrounds beside a narrow selection or a scrollbar. The PNG
+        // stream borrows the RGB buffer without mutating it between rows.
+        const BLOCK: usize = 256;
+        let above = if y == 0 { &[][..] } else { img.row(y - 1) };
+        let mut previous = above.chunks(BLOCK * 4);
+        for (src, dst) in img.row(y).chunks(BLOCK * 4).zip(rgb.chunks_mut(BLOCK * 3)) {
+            if previous.next() == Some(src) {
+                continue;
+            }
+            for (d, s) in dst
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                *d = [s[2], s[1], s[0]];
+            }
         }
     })
 }
@@ -122,7 +133,8 @@ pub fn encode_rgb_png<W: Write>(
     })
 }
 
-/// Writes a PNG whose RGB row `y` `fill` puts into the buffer it is given.
+/// Write each RGB row in order. From row 1 onwards, the buffer passed to
+/// `fill` still holds the previous row's RGB pixels.
 fn write_png<W: Write>(
     width: u32,
     height: u32,
@@ -144,14 +156,21 @@ fn write_png<W: Write>(
             unit: png::Unit::Meter,
         }));
     }
-    let mut writer = encoder.write_header().map_err(io::Error::other)?;
-    let mut stream = writer.stream_writer().map_err(io::Error::other)?;
+    let as_io = |err| match err {
+        png::EncodingError::IoError(e) => e,
+        other => io::Error::other(other),
+    };
+    let mut writer = encoder.write_header().map_err(as_io)?;
+    let mut stream = writer.stream_writer().map_err(as_io)?;
     let mut rgb = vec![0u8; width as usize * 3];
     for y in 0..height {
         fill(y, &mut rgb);
         stream.write_all(&rgb)?;
     }
-    stream.finish().map_err(io::Error::other)
+    stream.finish().map_err(as_io)?;
+    // StreamWriter finishes IDAT. Only Writer::finish writes IEND and propagates the
+    // underlying flush error. Both Drop implementations ignore late write errors.
+    writer.finish().map_err(as_io)
 }
 
 /// Where the pixels of an [`encode_tiff`] file start: right after the header, as RGB rows with no
@@ -284,11 +303,112 @@ pub struct Decoded {
     pub dpi: Option<f32>,
 }
 
+struct ComparisonLayout {
+    width: u32,
+    height: u32,
+    col: u32,
+    header: u32,
+    len: usize,
+}
+
+/// Check the pair before keeping a first frame, even when it compresses very well.
+pub fn comparison_fits(w: u32, h: u32, scale: f32) -> bool {
+    comparison_layout(w, h, scale).is_some()
+}
+
+fn comparison_layout(w: u32, h: u32, scale: f32) -> Option<ComparisonLayout> {
+    if w == 0 || h == 0 || !scale.is_finite() || scale <= 0. {
+        return None;
+    }
+    let px = |n: f32| (n * scale).round() as u32;
+    let col = w.max(px(84.));
+    let gap = px(6.);
+    let header = px(32.);
+    let width = col.checked_mul(2)?.checked_add(gap)?;
+    let height = h.checked_add(header)?;
+    let len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    (len <= 160 * 1024 * 1024).then_some(ComparisonLayout {
+        width,
+        height,
+        col,
+        header,
+        len,
+    })
+}
+
+/// Compose equally sized opaque BGRA frames at native resolution. Use the
+/// display scale (base DPI differs by OS) and leave room for both headings.
+pub fn comparison(before: &Decoded, after: &Decoded, scale: f32) -> Option<Decoded> {
+    use crate::{text, theme::TYPE_LABEL};
+    use tiny_skia::{Paint, Pixmap};
+    let (w, h) = (before.width, before.height);
+    if (w, h) != (after.width, after.height) {
+        return None;
+    }
+    let ComparisonLayout {
+        width,
+        height,
+        col,
+        header,
+        len,
+    } = comparison_layout(w, h, scale)?;
+    let row = w as usize * 4;
+    if before.data.len() != h as usize * row || after.data.len() != h as usize * row {
+        return None;
+    }
+    let mut bar = Pixmap::new(width, header)?;
+    bar.fill(tiny_skia::Color::from_rgba8(32, 32, 32, 255));
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(255, 255, 255, 255);
+    for (x, label) in [(0, "До"), (width - col, "После")] {
+        let left = x as f32 + (col as f32 - text::width(TYPE_LABEL, scale, label)) / 2.;
+        text::draw(&mut bar, TYPE_LABEL, scale, label, left, 8. * scale, &paint);
+    }
+    // The header is grayscale, so its RGBA and BGRA bytes are identical.
+    let mut data = Vec::with_capacity(len);
+    data.extend_from_slice(bar.data());
+    // Write each output pixel once. Only the gap and the margins of very narrow
+    // selections need a background colour.
+    let padding = (col - w) as usize * 4;
+    let left = (col - w) as usize / 2 * 4;
+    let middle = [32, 32, 32, 255].repeat((width - col - w) as usize);
+    for (a, b) in before
+        .data
+        .chunks_exact(row)
+        .zip(after.data.chunks_exact(row))
+    {
+        data.extend_from_slice(&middle[..left]);
+        data.extend_from_slice(a);
+        data.extend_from_slice(&middle);
+        data.extend_from_slice(b);
+        data.extend_from_slice(&middle[..padding - left]);
+    }
+    debug_assert_eq!(data.len(), len);
+    Some(Decoded {
+        width,
+        height,
+        data,
+        dpi: after.dpi,
+    })
+}
+
 /// Reads an 8-bit PNG of any color type. Transparent pixels are composed over white: the editor
 /// shows and saves opaque images.
 pub fn decode_png<R: BufRead + Seek>(input: R) -> io::Result<Decoded> {
     let mut decoder = png::Decoder::new(input);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    // png's own allocation limit covers the decoder's scratch space, not our
+    // output buffer. Check the header before allocating either.
+    let header = decoder.read_header_info().map_err(io::Error::other)?;
+    let pixels = u64::from(header.width) * u64::from(header.height);
+    if pixels > 256 * 1024 * 1024 / 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PNG exceeds 256 MiB decoded",
+        ));
+    }
     let mut reader = decoder.read_info().map_err(io::Error::other)?;
     let info = reader.info();
     let (width, height) = (info.width, info.height);
@@ -298,25 +418,34 @@ pub fn decode_png<R: BufRead + Seek>(input: R) -> io::Result<Decoded> {
         .map(|d| d.xppu as f32 * METRES_PER_INCH);
     let (color, _) = reader.output_color_type();
     let channels = color.samples();
-    let mut data = vec![0u8; width as usize * height as usize * 4];
-    let mut rows = data.chunks_exact_mut(width as usize * 4);
-    while let Some(row) = reader.next_row().map_err(io::Error::other)? {
-        let Some(out) = rows.next() else { break };
-        let out = out.as_chunks_mut::<4>().0;
-        let px = row.data().chunks_exact(channels);
-        for (d, s) in out.iter_mut().zip(px) {
-            let (r, g, b, a) = match *s {
-                [l] => (l, l, l, 255),
-                [l, a] => (l, l, l, a),
-                [r, g, b] => (r, g, b, 255),
-                [r, g, b, a] => (r, g, b, a),
-                _ => (0, 0, 0, 255),
+    let stride = width as usize * 4;
+    let mut data = vec![0u8; pixels as usize * 4];
+    if info.interlaced {
+        // Adam7 rows contain only a subset of a scanline. Scatter those BGRA
+        // samples into the final buffer, reusing one row for all seven passes.
+        let mut line = vec![0; stride];
+        while let Some(row) = reader.next_interlaced_row().map_err(io::Error::other)? {
+            let png::InterlaceInfo::Adam7(pass) = row.interlace() else {
+                return Err(io::ErrorKind::InvalidData.into());
             };
-            // Over white.
-            let over = |c: u8| ((c as u16 * a as u16 + 255 * (255 - a as u16) + 127) / 255) as u8;
-            *d = [over(b), over(g), over(r), 255];
+            let out = &mut line[..row.data().len() / channels * 4];
+            decode_row(row.data(), channels, out);
+            png::expand_interlaced_row(&mut data, stride, out, pass, 32);
+        }
+    } else {
+        let mut rows = data.chunks_exact_mut(stride);
+        while let Some(row) = reader.next_row().map_err(io::Error::other)? {
+            let out = rows.next().ok_or(io::ErrorKind::InvalidData)?;
+            if row.data().len() != width as usize * channels {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            decode_row(row.data(), channels, out);
+        }
+        if rows.len() != 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
     }
+    reader.finish().map_err(io::Error::other)?;
     Ok(Decoded {
         width,
         height,
@@ -325,9 +454,115 @@ pub fn decode_png<R: BufRead + Seek>(input: R) -> io::Result<Decoded> {
     })
 }
 
+fn decode_row(src: &[u8], channels: usize, dst: &mut [u8]) {
+    let out = dst.as_chunks_mut::<4>().0;
+    if channels == 3 {
+        // The format written by Shot.
+        for (d, &[r, g, b]) in out.iter_mut().zip(src.as_chunks::<3>().0) {
+            *d = [b, g, r, 255];
+        }
+        return;
+    }
+    for (d, s) in out.iter_mut().zip(src.chunks_exact(channels)) {
+        let (r, g, b, a) = match *s {
+            [l] => (l, l, l, 255),
+            [l, a] => (l, l, l, a),
+            [r, g, b, a] => (r, g, b, a),
+            _ => unreachable!("PNG sample count"),
+        };
+        let over = |c: u8| ((c as u16 * a as u16 + 255 * (255 - a as u16) + 127) / 255) as u8;
+        *d = [over(b), over(g), over(r), 255];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn png_reports_late_write_and_flush_failures() {
+        struct Sink {
+            left: usize,
+            flush_error: bool,
+        }
+        impl Write for Sink {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.left == 0 && !data.is_empty() {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                let accepted = self.left.min(data.len());
+                self.left -= accepted;
+                Ok(accepted)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.flush_error {
+                    Err(io::ErrorKind::StorageFull.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let px = BgrxView {
+            width: 2,
+            height: 1,
+            stride: 8,
+            data: &[1; 8],
+        };
+        let mut good = Vec::new();
+        encode_png(px, &mut good, Compression::Fast, Some(96.0)).unwrap();
+        assert_eq!(&good[good.len() - 8..good.len() - 4], b"IEND");
+        let write = |left, flush_error| {
+            encode_png(
+                px,
+                io::BufWriter::new(Sink { left, flush_error }),
+                Compression::Fast,
+                Some(96.0),
+            )
+        };
+        for limit in [0, 1, good.len() - 12, good.len() - 1] {
+            assert_eq!(
+                write(limit, false).unwrap_err().kind(),
+                io::ErrorKind::StorageFull,
+                "accepted {limit} bytes"
+            );
+        }
+        assert!(write(good.len(), true).is_err());
+        write(good.len(), false).unwrap();
+    }
+
+    #[test]
+    fn png_reuses_only_identical_blocks_including_a_short_tail_and_padded_stride() {
+        let w = 517;
+        let h = 16;
+        let stride = w * 4 + 8;
+        let mut data = vec![111u8; stride * h];
+        let mut expected = Vec::new();
+        for (y, row) in data.chunks_exact_mut(stride).enumerate() {
+            row[w * 4..].fill(y as u8);
+            if (4..12).contains(&y) {
+                row[w * 4 - 2] = 112;
+            }
+            if (6..9).contains(&y) {
+                row[256 * 4] = 109;
+                row[255 * 4 + 1] = 42;
+            }
+            expected.extend_from_slice(&row[..w * 4]);
+        }
+        for pixel in expected.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        let frame = BgrxView {
+            width: w as u32,
+            height: h as u32,
+            stride,
+            data: &data,
+        };
+        for mode in [Compression::Fast, Compression::Balanced] {
+            let mut png = Vec::new();
+            encode_png(frame, &mut png, mode, None).unwrap();
+            assert_eq!(decode_png(io::Cursor::new(png)).unwrap().data, expected);
+        }
+    }
 
     #[test]
     fn png_round_trip_keeps_colors() {
@@ -362,6 +597,66 @@ mod tests {
         let mut rgb = vec![0; reader.output_buffer_size().unwrap()];
         reader.next_frame(&mut rgb).unwrap();
         assert_eq!(rgb, [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn interlaced_png_reconstructs_rows_instead_of_treating_passes_as_rows() {
+        // 2×2 RGB, Adam7 passes 1, 6 and 7: red / green / blue and white.
+        let img = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2,
+            8, 2, 0, 0, 1, 138, 211, 170, 229, 0, 0, 0, 15, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+            0, 4, 16, 2, 8, 0, 32, 238, 5, 251, 245, 43, 233, 202, 0, 0, 0, 0, 73, 69, 78, 68, 174,
+            66, 96, 130,
+        ];
+        let decoded = decode_png(io::Cursor::new(img)).unwrap();
+        assert_eq!(
+            decoded.data,
+            [
+                0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255,
+            ]
+        );
+    }
+
+    #[test]
+    fn png_rejects_an_oversized_header_and_a_missing_or_truncated_end() {
+        let mut img = Vec::new();
+        png::Encoder::new(&mut img, 8192, 8193)
+            .write_header()
+            .unwrap();
+        assert!(
+            matches!(decode_png(io::Cursor::new(img)), Err(e) if e.kind() == io::ErrorKind::InvalidData)
+        );
+        let mut img = Vec::new();
+        encode_rgb_png(1, 1, &[2, 4, 5], &mut img, Compression::Fast, None).unwrap();
+        for missing in [1, 12, 16] {
+            assert!(decode_png(io::Cursor::new(&img[..img.len() - missing])).is_err());
+        }
+    }
+
+    #[test]
+    fn retina_comparison_centres_odd_margins_and_checks_the_final_size() {
+        let image = Decoded {
+            width: 1,
+            height: 1,
+            dpi: Some(144.),
+            data: vec![1, 2, 3, 255],
+        };
+        let pair = comparison(&image, &image, 2.).unwrap();
+        assert_eq!((pair.width, pair.height, pair.dpi), (348, 65, Some(144.)));
+        let last = &pair.data.as_chunks::<4>().0[348 * 64..];
+        for (x, &pixel) in last.iter().enumerate() {
+            assert_eq!(
+                pixel,
+                if x == 83 || x == 263 {
+                    [1, 2, 3, 255]
+                } else {
+                    [32, 32, 32, 255]
+                }
+            );
+        }
+        assert!(comparison_fits(5120, 2880, 2.));
+        assert!(!comparison_fits(7680, 4320, 2.));
+        assert!(!comparison_fits(u32::MAX, u32::MAX, 1.));
     }
 
     #[test]
@@ -416,6 +711,27 @@ mod tests {
         let profile = value(34675) as usize;
         assert_eq!(&tiff[profile..], icc);
         assert_eq!(u32_at(ifd + 2 + count * 12), 0);
+    }
+
+    #[test]
+    fn comparison_keeps_each_original_row_and_rejects_mismatched_images() {
+        let image = |color: [u8; 4]| Decoded {
+            width: 100,
+            height: 2,
+            dpi: Some(96.),
+            data: color.repeat(200),
+        };
+        let left = image([10, 20, 30, 255]);
+        let mut right = image([31, 21, 11, 255]);
+        let pair = comparison(&left, &right, 1.).unwrap();
+        assert_eq!((pair.width, pair.height), (206, 34));
+        assert!(pair.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        for row in pair.data.as_chunks::<824>().0.iter().skip(32) {
+            assert_eq!(row[..400], left.data[..400]);
+            assert_eq!(row[424..], right.data[..400]);
+        }
+        right.height += 1;
+        assert!(comparison(&left, &right, 1.).is_none());
     }
 
     #[test]

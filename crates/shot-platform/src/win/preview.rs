@@ -18,23 +18,25 @@ use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindo
 use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, PtInRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_LBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, EndDeferWindowPos,
-    GetCursorPos, GetWindowRect, HWND_MESSAGE, HWND_TOPMOST, IDC_HAND, KillTimer, LoadCursorW,
-    MA_NOACTIVATE, MSG, PostMessageW, RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowDisplayAffinity,
-    SetWindowPos, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_APP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow,
+    EndDeferWindowPos, GetCursorPos, GetWindowRect, HWND_MESSAGE, HWND_TOPMOST, IDC_HAND,
+    KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, RegisterClassW, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetTimer,
+    SetWindowDisplayAffinity, SetWindowPos, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE,
+    WINDOW_EX_STYLE, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
 use super::Bitmap;
 
 const CLASS: windows::core::PCWSTR = w!("ShotPreview");
+const NOTICE_CLASS: windows::core::PCWSTR = w!("ShotPreviewNotice");
 /// Posted to the notice window by [`Notifier::notify`], from any thread.
 const WM_PREVIEW_NOTIFY: u32 = WM_APP + 0x30;
 /// Posted to the notice window by [`PreviewWindows::acquire`]: the spare pair it gave out is
@@ -51,6 +53,11 @@ pub enum PreviewEvent {
     /// The cursor came onto the card.
     Enter(usize),
     Leave(usize),
+    /// Remember the visible action before asynchronous work changes the card.
+    Press {
+        slot: usize,
+        at: Point,
+    },
     /// A click at `at`, in the card's own pixels.
     Click {
         slot: usize,
@@ -131,11 +138,18 @@ impl PreviewWindows {
             lpszClassName: CLASS,
             ..Default::default()
         };
-        unsafe { RegisterClassW(&class) };
+        unsafe {
+            RegisterClassW(&class);
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(notice_proc),
+                lpszClassName: NOTICE_CLASS,
+                ..class
+            });
+        }
         let notice = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                CLASS,
+                NOTICE_CLASS,
                 None,
                 Default::default(),
                 0,
@@ -148,7 +162,11 @@ impl PreviewWindows {
                 None,
             )?
         };
-        unsafe { PostMessageW(Some(notice), WM_PREVIEW_SPARE, WPARAM(0), LPARAM(0))? };
+        unsafe { PostMessageW(Some(notice), WM_PREVIEW_SPARE, WPARAM(0), LPARAM(0)) }.inspect_err(
+            |_| {
+                let _ = unsafe { DestroyWindow(notice) };
+            },
+        )?;
         Ok(Self {
             pairs: Vec::new(),
             notice,
@@ -181,7 +199,9 @@ impl PreviewWindows {
 
     fn add_pair(&mut self) -> windows::core::Result<usize> {
         let shadow = create(WS_EX_TRANSPARENT)?;
-        let card = create(WINDOW_EX_STYLE(0))?;
+        let card = create(WINDOW_EX_STYLE(0)).inspect_err(|_| {
+            let _ = unsafe { DestroyWindow(shadow) };
+        })?;
         self.pairs.push(Pair {
             card,
             shadow,
@@ -240,14 +260,13 @@ impl PreviewWindows {
         if p.shown {
             return Ok(());
         }
-        p.shown = true;
         let (new_shadow, new_card) = (p.shadow, p.card);
         // One move for all: the new shadow on top, then every card over it, so that no shadow
         // lies on a card.
         let cards: Vec<HWND> = self
             .pairs
             .iter()
-            .filter(|q| q.shown)
+            .filter(|q| q.shown || q.card == new_card)
             .map(|q| q.card)
             .collect();
         let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
@@ -271,8 +290,10 @@ impl PreviewWindows {
                 };
                 batch = DeferWindowPos(batch, card, Some(HWND_TOPMOST), 0, 0, 0, 0, flags | show)?;
             }
-            EndDeferWindowPos(batch)
+            EndDeferWindowPos(batch)?;
         }
+        self.pairs[slot].shown = true;
+        Ok(())
     }
 
     /// Asks for [`PreviewEvent::Timer`] after `after`, or for none.
@@ -288,6 +309,14 @@ impl PreviewWindows {
                 }
             }
         }
+    }
+
+    /// A worker may have finished well after the mouse was released.
+    pub fn drag_held(&self, slot: usize) -> bool {
+        self.press.is_some_and(|p| p.slot == slot && p.dragged)
+            && self.pairs.get(slot).is_some_and(|pair| unsafe {
+                GetCapture() == pair.card && GetAsyncKeyState(VK_LBUTTON.0.into()) < 0
+            })
     }
 
     /// Drags the file at `path` out of the card in `slot`, with `image` under the cursor;
@@ -346,17 +375,12 @@ impl PreviewWindows {
             WM_LBUTTONDOWN => {
                 let at = point_of(msg.lParam);
                 unsafe { SetCapture(p.card) };
-                let entered = ensure_tracking(p);
                 self.press = Some(Press {
                     slot,
                     from: at,
                     dragged: false,
                 });
-                Some(if entered {
-                    PreviewEvent::Enter(slot)
-                } else {
-                    PreviewEvent::Internal
-                })
+                Some(PreviewEvent::Press { slot, at })
             }
             WM_MOUSEMOVE => {
                 let entered = ensure_tracking(p);
@@ -462,7 +486,11 @@ fn create(extra: WINDOW_EX_STYLE) -> windows::core::Result<HWND> {
             &TRUE as *const _ as _,
             size_of_val(&TRUE) as u32,
         );
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        // Never show a preview that could end up in the next capture.
+        if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+            let _ = DestroyWindow(hwnd);
+            return Err(e);
+        }
     }
     Ok(hwnd)
 }
@@ -513,6 +541,17 @@ fn layer(hwnd: HWND, sprite: Option<Sprite>, at: Point, alpha: u8) -> windows::c
     }
 }
 
+/// Only the message-only window can defer events consumed by PreviewWindows::event.
+unsafe extern "system" fn notice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PREVIEW_NOTIFY | WM_PREVIEW_SPARE => {
+            super::wait::defer(hwnd, msg);
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -521,5 +560,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(1)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_nested_dispatch_preserves_and_coalesces_save_notifications() {
+        let notice = HWND::default();
+        let mut windows = PreviewWindows {
+            pairs: Vec::new(),
+            notice,
+            spares: 1,
+            press: None,
+        };
+        for _ in 0..2 {
+            unsafe { notice_proc(notice, WM_PREVIEW_NOTIFY, WPARAM(0), LPARAM(0)) };
+        }
+        super::super::wait::defer(notice, WM_TIMER);
+        let mut message = MSG::default();
+        assert!(super::super::wait::deferred(&mut message));
+        assert!(matches!(
+            windows.event(&message),
+            Some(PreviewEvent::Notify)
+        ));
+        assert!(super::super::wait::deferred(&mut message));
+        assert_eq!(message.message, WM_TIMER);
+        assert!(!super::super::wait::deferred(&mut message));
     }
 }

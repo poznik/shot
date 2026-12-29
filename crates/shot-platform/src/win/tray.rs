@@ -6,14 +6,18 @@
 //! The window procedure only posts messages to itself; the app reads them with [`Tray::event`],
 //! as it reads the overlay's.
 
+use std::cell::Cell;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use shot_core::geom::Point;
-use shot_core::tray::{Command, Item};
+use shot_core::tray::{CaptureMode, Command, Item};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
@@ -27,8 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, RegisterClassW, RegisterWindowMessageW,
     SM_MENUDROPALIGNMENT, SetForegroundWindow, SetMenuDefaultItem, SetTimer, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_NULL, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_HOTKEY, WM_NULL, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, PCSTR, PCWSTR, w};
 
@@ -53,6 +57,15 @@ const MENU_FADE_MS: u32 = 250;
 
 /// `RegisterWindowMessageW("TaskbarCreated")`: Explorer restarted, icons must be added again.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    // Let modal UI loops dispatch WM_HOTKEY to our window. A thread-only hotkey would be lost.
+    static TRAY: Cell<Option<HWND>> = const { Cell::new(None) };
+}
+
+pub(super) fn hotkey_window() -> Option<HWND> {
+    TRAY.get()
+}
 
 /// The tray PNGs of one look at each size the tray uses (`docs/design/icons.md`).
 macro_rules! icon_set {
@@ -130,17 +143,20 @@ const DARK_ALERT: IconSet = icon_set!("dark", "tray-alert");
 
 pub enum TrayEvent {
     /// A left click on the icon or `Enter` on it, or `Снять` chosen in the menu a moment ago.
-    Capture,
+    Capture(CaptureMode),
     /// A right click: show the menu with [`Tray::menu`] at this point.
     Menu(Point),
     /// Shot was launched again.
     Wake,
+    /// The shell's colors or display configuration may have changed.
+    Theme,
 }
 
 pub struct Tray {
     hwnd: HWND,
     icon: HICON,
     tooltip: String,
+    delayed: Cell<Option<CaptureMode>>,
     alert: bool,
 }
 
@@ -177,9 +193,11 @@ impl Tray {
                 hwnd,
                 icon: HICON::default(),
                 tooltip: tooltip.to_string(),
+                delayed: Cell::new(None),
                 alert,
             };
             tray.add();
+            TRAY.set(Some(hwnd));
             Ok(tray)
         }
     }
@@ -200,7 +218,7 @@ impl Tray {
             return None;
         }
         match msg.message {
-            WM_TRAY_SELECT => Some(TrayEvent::Capture),
+            WM_TRAY_SELECT => Some(TrayEvent::Capture(CaptureMode::Quick)),
             WM_TRAY_MENU => {
                 let (x, y) = (msg.wParam.0 as i16, (msg.wParam.0 >> 16) as i16);
                 Some(TrayEvent::Menu(Point::new(x.into(), y.into())))
@@ -208,11 +226,11 @@ impl Tray {
             WM_TRAY_WAKE => Some(TrayEvent::Wake),
             WM_TRAY_REFRESH => {
                 self.add();
-                None
+                Some(TrayEvent::Theme)
             }
             WM_TIMER if msg.wParam.0 == TIMER_CAPTURE => {
                 let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_CAPTURE) };
-                Some(TrayEvent::Capture)
+                self.delayed.take().map(TrayEvent::Capture)
             }
             _ => None,
         }
@@ -271,8 +289,10 @@ impl Tray {
             let _ = DestroyMenu(menu);
             commands.get((id.0 as usize).checked_sub(1)?).copied()
         };
-        if chosen == Some(Command::Capture) {
-            unsafe { SetTimer(Some(self.hwnd), TIMER_CAPTURE, MENU_FADE_MS, None) };
+        if let Some(Command::Capture(mode)) = chosen {
+            if unsafe { SetTimer(Some(self.hwnd), TIMER_CAPTURE, MENU_FADE_MS, None) } != 0 {
+                self.delayed.set(Some(mode));
+            }
             return None;
         }
         chosen
@@ -338,6 +358,7 @@ impl Tray {
 
 impl Drop for Tray {
     fn drop(&mut self) {
+        TRAY.set(None);
         self.notify(NIM_DELETE);
         unsafe {
             let _ = DestroyIcon(self.icon);
@@ -369,16 +390,21 @@ fn taskbar_dpi() -> u32 {
 /// apps' theme. Uses uxtheme's unnamed exports (Windows 10 1903 and later), the only way to get
 /// dark Win32 menus; on older systems the menus stay light.
 pub fn set_menu_theme(dark: Option<bool>) {
-    unsafe {
-        let Ok(uxtheme) = LoadLibraryW(w!("uxtheme.dll")) else {
-            return;
-        };
+    type SetMode = unsafe extern "system" fn(i32) -> i32;
+    type Flush = unsafe extern "system" fn();
+    // Keep a single library reference alive across all changes of the system theme.
+    static MENU: OnceLock<Option<(SetMode, Flush)>> = OnceLock::new();
+    let api = MENU.get_or_init(|| unsafe {
+        let uxtheme = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
         // 135: SetPreferredAppMode(Default, AllowDark, ForceDark, ForceLight); 136: FlushMenuThemes.
-        let set_mode = GetProcAddress(uxtheme, PCSTR(135 as *const u8));
-        let flush = GetProcAddress(uxtheme, PCSTR(136 as *const u8));
-        if let (Some(set_mode), Some(flush)) = (set_mode, flush) {
-            let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
-            let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
+        let set_mode = GetProcAddress(uxtheme, PCSTR(135 as *const u8))?;
+        let flush = GetProcAddress(uxtheme, PCSTR(136 as *const u8))?;
+        let set_mode: SetMode = std::mem::transmute(set_mode);
+        let flush: Flush = std::mem::transmute(flush);
+        Some((set_mode, flush))
+    });
+    if let Some((set_mode, flush)) = api {
+        unsafe {
             set_mode(match dark {
                 None => 1,
                 Some(true) => 2,
@@ -429,6 +455,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         LRESULT(0)
     };
     match msg {
+        WM_HOTKEY | WM_TRAY_SELECT | WM_TRAY_WAKE | WM_TRAY_REFRESH if TRAY.get() == Some(hwnd) => {
+            let event = if msg == WM_HOTKEY {
+                WM_TRAY_SELECT
+            } else {
+                msg
+            };
+            super::wait::defer(hwnd, event);
+            LRESULT(0)
+        }
         WM_TRAY_ICON => match lp.0 as u32 & 0xFFFF {
             NIN_SELECT | NIN_KEYSELECT => post(WM_TRAY_SELECT, WPARAM(0)),
             // Version 4 puts the anchor point in `wParam`.

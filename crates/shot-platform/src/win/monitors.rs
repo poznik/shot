@@ -11,6 +11,8 @@ use windows::core::BOOL;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Monitor {
+    /// Opaque display identity for this session only.
+    pub id: u64,
     pub rect: Rect,
     /// The part not covered by the taskbar: where the preview goes.
     pub work: Rect,
@@ -32,6 +34,7 @@ pub fn monitors() -> Vec<Monitor> {
             let (mut dpi_x, mut dpi_y) = (96, 96);
             let _ = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
             list.push(Monitor {
+                id: hmon.0 as usize as u64,
                 rect: to_rect(info.rcMonitor),
                 work: to_rect(info.rcWork),
                 scale: dpi_x as f32 / 96.0,

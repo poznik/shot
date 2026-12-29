@@ -8,6 +8,9 @@ use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, WM_HOTKEY};
 use crate::app::{App, HOTKEY_CAPTURE, Session};
 
 pub fn run() {
+    if let Some(code) = sys::Clipboard::run_helper() {
+        std::process::exit(code);
+    }
     let _ = sys::enable_per_monitor_dpi();
     let Some((mut app, watch)) = App::start() else {
         return;
@@ -15,7 +18,7 @@ pub fn run() {
     let mut session: Option<Session> = None;
     let mut msg = MSG::default();
     loop {
-        app.serve_windows();
+        app.serve_windows(session.is_some());
         match sys::next_event(&mut msg, watch.as_ref()) {
             Wake::Quit => break,
             Wake::Folder => {
@@ -26,15 +29,20 @@ pub fn run() {
         }
         if let Some(event) = app.tray.event(&msg) {
             match event {
-                TrayEvent::Capture if session.is_none() => session = Session::start(&mut app, 0),
+                TrayEvent::Capture(mode) if session.is_none() => {
+                    session = Session::start_mode(&mut app, 0, mode)
+                }
                 TrayEvent::Menu(at) if session.is_none() => app.menu(at),
-                TrayEvent::Wake => app.open_settings(),
+                TrayEvent::Wake => app.request_settings(),
+                TrayEvent::Theme => {
+                    app.refresh_theme();
+                    app.previews.refresh_displays();
+                }
                 _ => {}
             }
             continue;
         }
         if app.previews.event(&msg) {
-            app.open_editors();
             continue;
         }
         if msg.message == WM_HOTKEY && msg.wParam.0 == HOTKEY_CAPTURE as usize {
@@ -53,6 +61,7 @@ pub fn run() {
         {
             s.finish(&mut app, outcome);
         }
+        sys::translate_editor_key(&msg);
         unsafe { DispatchMessageW(&msg) };
     }
 }

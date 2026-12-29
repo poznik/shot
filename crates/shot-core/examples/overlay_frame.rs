@@ -4,7 +4,8 @@
 //!
 //! Prints min / median / p95 / max in ms for: the first frame (sprites drawn, every pixel
 //! dimmed), a full redraw, and one input with its damage redrawn while dragging an area,
-//! hovering inside a window and moving between windows.
+//! hovering inside a window and moving between windows. The same drag is replayed with
+//! the magnifier on, including the damage it adds.
 
 use std::time::{Duration, Instant};
 
@@ -160,6 +161,12 @@ fn main() {
         let k = if i < 120 { i } else { 240 - i };
         Event::Move(Point::new(620 + k * 25, 420 + k * 13))
     });
-    let (t, px) = timed_steps(&mut screen, &mut overlay, drag);
+    let (t, px) = timed_steps(&mut screen, &mut overlay, drag.clone());
     report("drag an area, per move", t, Some(px));
+    let mut overlay = Overlay::new(selection(scale, &windows, Point::new(1000, 800)), true);
+    screen.render(&mut overlay, full);
+    screen.step(&mut overlay, Event::ToggleMagnifier);
+    screen.step(&mut overlay, Event::Press(Point::new(600, 400)));
+    let (t, px) = timed_steps(&mut screen, &mut overlay, drag);
+    report("drag with magnifier, per move", t, Some(px));
 }

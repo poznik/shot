@@ -1,8 +1,12 @@
-//! Undo and redo (`docs/design/editor.md`, "Keys"): whole snapshots of the editor's objects,
-//! which are a few dozen bytes each.
+//! Undo and redo (`docs/design/editor.md`, "Keys"). The editor records one inverse
+//! operation per gesture, even when the image already contains many annotations.
+
+use std::collections::VecDeque;
+
+const MAX_STEPS: usize = 512;
 
 pub struct History<T> {
-    undo: Vec<T>,
+    undo: VecDeque<T>,
     redo: Vec<T>,
     /// The series the last edit belongs to: further edits of the same series are one step.
     series: Option<u64>,
@@ -11,7 +15,7 @@ pub struct History<T> {
 impl<T> Default for History<T> {
     fn default() -> Self {
         Self {
-            undo: Vec::new(),
+            undo: VecDeque::new(),
             redo: Vec::new(),
             series: None,
         }
@@ -25,14 +29,17 @@ impl<T> History<T> {
         if series.is_some() && series == self.series {
             return;
         }
-        self.undo.push(before);
+        if self.undo.len() == MAX_STEPS {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(before);
         self.redo.clear();
         self.series = series;
     }
 
     /// The state to go back to, given the `current` one.
     pub fn undo(&mut self, current: T) -> Option<T> {
-        let prev = self.undo.pop()?;
+        let prev = self.undo.pop_back()?;
         self.redo.push(current);
         self.series = None;
         Some(prev)
@@ -40,7 +47,7 @@ impl<T> History<T> {
 
     pub fn redo(&mut self, current: T) -> Option<T> {
         let next = self.redo.pop()?;
-        self.undo.push(current);
+        self.undo.push_back(current);
         self.series = None;
         Some(next)
     }
@@ -52,11 +59,34 @@ impl<T> History<T> {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
+
+    /// Apply one inverse edit and save its opposite for the return trip.
+    pub(super) fn step(&mut self, redo: bool, apply: impl FnOnce(T) -> T) {
+        if redo {
+            if let Some(next) = self.redo.pop() {
+                self.undo.push_back(apply(next));
+            }
+        } else if let Some(prev) = self.undo.pop_back() {
+            self.redo.push(apply(prev));
+        }
+        self.series = None;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_the_latest_steps() {
+        let mut h = History::default();
+        for i in 0..MAX_STEPS + 1 {
+            h.record(i, None);
+        }
+        assert_eq!(h.undo.len(), MAX_STEPS);
+        assert_eq!(h.undo.front(), Some(&1));
+        assert_eq!(h.undo.back(), Some(&MAX_STEPS));
+    }
 
     #[test]
     fn undo_redo_and_a_new_edit_clears_redo() {

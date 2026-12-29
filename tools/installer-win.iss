@@ -1,4 +1,4 @@
-; The Windows installer of Shot, compiled by tools/installer-win.py with Inno Setup 6.
+﻿; The Windows installer of Shot, compiled by tools/installer-win.py with Inno Setup 6.
 ;
 ; Per user, no administrator rights: Shot goes to %LOCALAPPDATA%\Programs\Shot, the folder the
 ; 1.0 README suggested for the portable shot.exe, so an update over it keeps start at login.
@@ -39,19 +39,30 @@ MinVersion=10.0.19045
 SetupIconFile={#Icon}
 UninstallDisplayIcon={app}\shot.exe
 UninstallDisplayName=Shot
+; All installed files and shortcuts are present in each full package. Do not append the
+; old uninstaller's recursive LocalAppData deletion rule to the new uninstall log.
+UninstallLogMode=overwrite
 WizardStyle=modern
 ShowLanguageDialog=no
 LanguageDetectionMethod=uilanguage
 Compression=lzma2/max
 SolidCompression=yes
 OutputBaseFilename=Shot-{#Version}-windows-x64-setup
-; [Code] ends Shot before the files are copied; this is only the fallback.
-CloseApplications=force
+; Setup and Uninstall both ask for a normal exit through the tray. This also covers
+; portable copies and previous versions. Keep waiting if an editor cannot save.
+AppMutex=Local\Shot.Instance
+CloseApplications=no
 RestartApplications=no
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
+
+[Messages]
+ru.SetupAppRunningError=%1 уже запущен.%n%nДождитесь сохранения снимков, нажмите правой кнопкой на значок Shot в трее и выберите «Выход». Затем нажмите «ОК», чтобы продолжить установку.
+ru.UninstallAppRunningError=%1 ещё работает.%n%nДождитесь сохранения снимков, нажмите правой кнопкой на значок Shot в трее и выберите «Выход». Затем нажмите «ОК», чтобы продолжить удаление.
+en.SetupAppRunningError=%1 is running.%n%nWait for your screenshots to finish saving, then right-click the Shot tray icon and choose Exit (Выход). Click OK to continue installation.
+en.UninstallAppRunningError=%1 is running.%n%nWait for your screenshots to finish saving, then right-click the Shot tray icon and choose Exit (Выход). Click OK to continue uninstalling.
 
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -63,52 +74,15 @@ Name: "{autoprograms}\Shot"; Filename: "{app}\shot.exe"
 Filename: "{app}\shot.exe"; Description: "{cm:LaunchProgram,Shot}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-; The log; the settings in %APPDATA%\Shot stay for a later install.
-Type: filesandordirs; Name: "{localappdata}\Shot"
+; Never recursively remove a directory the owner can also choose for their captures.
+Type: files; Name: "{localappdata}\Shot\shot.log"
+Type: dirifempty; Name: "{localappdata}\Shot"
 
 [Code]
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   ApprovedKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
   RunValue = 'Shot';
-  PROCESS_TERMINATE = $0001;
-  SYNCHRONIZE = $00100000;
-
-function GetWindowThreadProcessId(Wnd: HWND; var ProcessId: Cardinal): Cardinal;
-  external 'GetWindowThreadProcessId@user32.dll stdcall';
-function OpenProcess(Access: Cardinal; Inherit: Boolean; ProcessId: Cardinal): THandle;
-  external 'OpenProcess@kernel32.dll stdcall';
-function TerminateProcess(Process: THandle; ExitCode: Cardinal): Boolean;
-  external 'TerminateProcess@kernel32.dll stdcall';
-function WaitForSingleObject(Handle: THandle; Milliseconds: Cardinal): Cardinal;
-  external 'WaitForSingleObject@kernel32.dll stdcall';
-function CloseHandle(Handle: THandle): Boolean;
-  external 'CloseHandle@kernel32.dll stdcall';
-
-{ Ends the running Shot, wherever its shot.exe lies: it has one copy per user, so a Shot left
-  running would take the new one's start. Its hidden tray window gives it away. }
-procedure EndShot;
-var
-  Wnd: HWND;
-  Pid: Cardinal;
-  Process: THandle;
-  Tries: Integer;
-begin
-  for Tries := 1 to 5 do
-  begin
-    Wnd := FindWindowByClassName('ShotTray');
-    if Wnd = 0 then
-      Exit;
-    Pid := 0;
-    GetWindowThreadProcessId(Wnd, Pid);
-    Process := OpenProcess(PROCESS_TERMINATE or SYNCHRONIZE, False, Pid);
-    if Process = 0 then
-      Exit;
-    TerminateProcess(Process, 0);
-    WaitForSingleObject(Process, 5000);
-    CloseHandle(Process);
-  end;
-end;
 
 function InstalledExe: String;
 begin
@@ -117,8 +91,11 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  EndShot;
-  Result := '';
+  { Shot could have started while the user was going through the wizard. }
+  if CheckForMutexes('Local\Shot.Instance') or (FindWindowByClassName('ShotTray') <> 0) then
+    Result := FmtMessage(SetupMessage(msgSetupAppRunningError), ['Shot'])
+  else
+    Result := '';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -134,7 +111,6 @@ var
 begin
   if CurUninstallStep <> usUninstall then
     Exit;
-  EndShot;
   { Start at login goes only if it starts this copy. }
   if RegQueryStringValue(HKCU, RunKey, RunValue, Command)
     and SameText(RemoveQuotes(Command), InstalledExe) then

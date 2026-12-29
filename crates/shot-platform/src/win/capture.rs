@@ -4,30 +4,36 @@ use std::ptr::null_mut;
 
 use shot_core::geom::Rect;
 use shot_core::image::{BgrxMut, BgrxView};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ROP_CODE, ReleaseDC,
-    SRCCOPY, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, ROP_CODE,
+    ReleaseDC, SRCCOPY, SelectObject,
 };
+use windows::core::Error;
 
 /// A 32-bit top-down DIB section with a memory DC, placed at `rect` of the virtual screen: a
 /// captured monitor, or a canvas the overlay is drawn into. The memory belongs to the OS and goes
 /// back to it on drop; the memory DC can be blitted from directly (no extra copy to paint it).
 pub struct Bitmap {
-    pub rect: Rect,
+    pub(crate) rect: Rect,
     dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
     bits: *mut u8,
 }
 
-// SAFETY: a memory DC and a DIB section are not bound to the creating thread; `Bitmap` is owned
-// and used by one thread at a time.
+// SAFETY: a bitmap has a single owner and GDI writes finish before the pixels are handed off.
+// The worker reads the DIB, never the creating thread's screen DC.
 unsafe impl Send for Bitmap {}
 
 impl Bitmap {
     /// A bitmap of `rect`'s size. The OS hands out zeroed pages on first touch.
     pub fn new(rect: Rect) -> windows::core::Result<Self> {
+        let max_pixels = (isize::MAX as usize).min(u32::MAX as usize) / 4;
+        if rect.is_empty() || rect.area() > max_pixels as i64 {
+            return Err(E_INVALIDARG.into());
+        }
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -42,6 +48,9 @@ impl Bitmap {
         };
         unsafe {
             let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return Err(Error::new(E_FAIL, "CreateCompatibleDC"));
+            }
             let mut bits = null_mut();
             let bitmap = match CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) {
                 Ok(b) => b,
@@ -51,6 +60,11 @@ impl Bitmap {
                 }
             };
             let old = SelectObject(dc, bitmap.into());
+            if old.is_invalid() || bits.is_null() {
+                let _ = DeleteDC(dc);
+                let _ = DeleteObject(bitmap.into());
+                return Err(Error::new(E_FAIL, "Cannot select the DIB section"));
+            }
             Ok(Self {
                 rect,
                 dc,
@@ -59,6 +73,11 @@ impl Bitmap {
                 bits: bits as *mut u8,
             })
         }
+    }
+
+    /// Bounds of the allocation, fixed when the DIB was created.
+    pub fn rect(&self) -> Rect {
+        self.rect
     }
 
     fn stride(&self) -> usize {
@@ -118,6 +137,9 @@ pub fn capture_rects(rects: &[Rect], capture_blt: bool) -> windows::core::Result
     };
     unsafe {
         let screen = GetDC(None);
+        if screen.is_invalid() {
+            return Err(Error::new(E_FAIL, "GetDC(screen)"));
+        }
         let result = rects
             .iter()
             .map(|r| capture_rect(screen, *r, rop))
@@ -141,6 +163,34 @@ unsafe fn capture_rect(screen: HDC, rect: Rect, rop: ROP_CODE) -> windows::core:
             rect.y,
             rop,
         )?;
+        // The CPU and the PNG worker read from the DIB directly. A successful BitBlt may
+        // still be in the calling thread's GDI batch.
+        if !GdiFlush().as_bool() {
+            return Err(Error::new(E_FAIL, "GdiFlush(capture)"));
+        }
     }
     Ok(capture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_bounds_never_reach_gdi() {
+        for (w, h) in [(0, 1), (10, -1), (1, i32::MIN), (65536, 65536)] {
+            assert!(Bitmap::new(Rect::new(0, 0, w, h)).is_err());
+        }
+    }
+
+    #[test]
+    fn surface_size_and_stride_match_the_allocation() {
+        let rect = Rect::new(-100, 50, 5, 3);
+        let mut bitmap = Bitmap::new(rect).unwrap();
+        assert_eq!(bitmap.rect(), rect);
+        bitmap.view_mut().data.fill(23);
+        let view = bitmap.view();
+        assert_eq!((view.stride, view.data.len()), (20, 60));
+        assert_eq!(view.row(2), [23; 20]);
+    }
 }

@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/shot", "crates/shot-core", "crates/shot-platform"]
 
 [workspace.package]
-version = "2.3.0"
+version = "2.4.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -12,7 +12,6 @@ publish = false
 [workspace.dependencies]
 shot-core = { path = "crates/shot-core" }
 shot-platform = { path = "crates/shot-platform" }
-ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
 block2 = "0.6"
 libc = "0.2"
 objc2 = "0.6"
@@ -26,10 +25,14 @@ objc2-io-surface = "0.3"
 objc2-quartz-core = "0.3"
 objc2-screen-capture-kit = "0.3"
 objc2-service-management = "0.3"
+objc2-vision = { version = "0.3", default-features = false }
 png = "0.18"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 toml = "1.1"
 windows = "0.62"
+# Only the Windows and macOS spike windows use winit. They need raw-window-handle 0.6
+# for softbuffer, not winit's default Unix window decorations and their font stack.
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -870,13 +870,10 @@ fn scenes(dir: &Path, words: &Words) {
             },
         );
     };
-    // The swatches sit in the toolbar centered at the top: 279 + 32 i logical px from its left.
-    let toolbar_left = (size.0 as f32 - 888.0 * S) / 2.0;
+    let toolbar = shot_core::editor::chrome::Toolbar::at(size, S);
     let swatch = |i: usize| {
-        (
-            toolbar_left + (279.0 + 32.0 * i as f32 + 14.0) * S,
-            34.0 * S,
-        )
+        let r = toolbar.button_rect(shot_core::editor::chrome::Button::Color(i));
+        ((r.x + r.width / 2) as f32, (r.y + r.height / 2) as f32)
     };
 
     key(&mut editor, &mut send, 'r');

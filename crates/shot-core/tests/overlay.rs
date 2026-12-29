@@ -162,6 +162,34 @@ fn drag_area_moves_the_hint_up() {
 }
 
 #[test]
+fn magnifier_shows_a_window_corner_on_the_frozen_desktop() {
+    check(Scene {
+        name: "magnifier",
+        width: 640,
+        height: 400,
+        scale: 1.0,
+        hint: true,
+        events: vec![
+            Event::Press(p(120, 90)),
+            Event::Move(p(379, 140)),
+            Event::ToggleMagnifier,
+        ],
+    });
+}
+
+#[test]
+fn magnifier_flips_in_a_retina_corner() {
+    check(Scene {
+        name: "magnifier-retina",
+        width: 1120,
+        height: 720,
+        scale: 2.0,
+        hint: false,
+        events: vec![Event::ToggleMagnifier, Event::Move(p(1118, 719))],
+    });
+}
+
+#[test]
 fn label_flips_at_the_corner_at_150_percent() {
     check(Scene {
         name: "desktop-150",

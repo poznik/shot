@@ -35,6 +35,9 @@ pub enum Event {
     Overlay(overlay::Event),
     /// A file in the watched folder changed.
     Folder,
+    /// Refresh preview colors even when no titled windows are open.
+    Theme,
+    DisplaysChanged,
     /// Shot became the active app: the user may come back from the system settings.
     Activated,
     /// An event went to a window or the menu bar; nothing changed for the app.
@@ -108,6 +111,7 @@ pub fn init() {
     app.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*delegate)));
     DELEGATE.with(|d| *d.borrow_mut() = Some(delegate));
     app.finishLaunching();
+    super::titled::watch_theme();
     super::dev::listen();
 }
 

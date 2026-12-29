@@ -14,21 +14,26 @@ fn image() -> Pixmap {
     p
 }
 
+fn options(destination: Destination, has_file: bool) -> Open {
+    Open {
+        image: image(),
+        image_scale: 1.0,
+        name: "Shot 2026-10-22 17-03-15.png".into(),
+        has_file,
+        window: (960, 600),
+        scale: 1.0,
+        dark: false,
+        destination,
+        os: Os::Windows,
+    }
+}
+
 fn open(destination: Destination, has_file: bool) -> Editor {
-    Editor::new(
-        Open {
-            image: image(),
-            image_scale: 1.0,
-            name: "Shot 2026-10-22 17-03-15.png".into(),
-            has_file,
-            window: (960, 600),
-            scale: 1.0,
-            dark: false,
-            destination,
-            os: Os::Windows,
-        },
-        Instant::now(),
-    )
+    Editor::new(options(destination, has_file), Instant::now())
+}
+
+fn private_editor() -> Editor {
+    Editor::new_private(options(Destination::Both, true), Instant::now())
 }
 
 fn editor() -> Editor {
@@ -487,8 +492,9 @@ fn closing_with_edits_saves_them() {
 fn enter_finishes_by_the_destination() {
     for (destination, has_file, edit, want) in [
         (Destination::Both, true, true, (true, true)),
-        // Nothing new to write: the file already holds it.
+        // Verify that the file still holds the unedited image.
         (Destination::Both, true, false, (false, true)),
+        (Destination::File, true, false, (false, false)),
         (Destination::Clipboard, false, true, (false, true)),
         (Destination::File, false, false, (true, false)),
     ] {
@@ -499,11 +505,90 @@ fn enter_finishes_by_the_destination() {
         key(&mut e, Key::Enter, false, false);
         assert_eq!(
             e.take_requests(),
-            [Request::SaveAndClose {
-                file: want.0,
-                copy: want.1
+            [if destination.file() && has_file && !edit {
+                Request::EnsureFileAndClose { copy: want.1 }
+            } else {
+                Request::SaveAndClose {
+                    file: want.0,
+                    copy: want.1,
+                }
             }],
             "{destination:?} {has_file} {edit}"
+        );
+    }
+}
+
+#[test]
+fn enter_hint_follows_output_mode_and_yields_to_the_pen_and_notices() {
+    for (mode, expected) in [
+        (Destination::Clipboard, "Enter — в буфер и закрыть"),
+        (Destination::File, "Enter — в файл и закрыть"),
+        (Destination::Both, "Enter — в файл и буфер, затем закрыть"),
+    ] {
+        let mut e = open(mode, true);
+        assert_eq!(e.enter_hint(), expected);
+        for (width, height, scale) in [(960, 600, 1.0), (580, 360, 1.0), (480, 600, 2.0)] {
+            e.handle(
+                Input::Resize {
+                    width,
+                    height,
+                    scale,
+                },
+                e.now,
+            );
+            let hint = e.visible_hint().unwrap();
+            let at = hint.at;
+            let bounds = hint.rect();
+            assert!(at.x >= 0 && at.y >= 0 && bounds.right() <= width as i32);
+            for other in [
+                chrome::drag_out_rect(e.window(), scale),
+                chrome::zoom_label_rect(e.window(), scale, 800),
+            ] {
+                assert!(bounds.intersect(&other).is_none());
+            }
+            e.handle(
+                Input::Move {
+                    x: at.x as f32,
+                    y: at.y as f32,
+                    shift: false,
+                },
+                e.now,
+            );
+            assert!(e.visible_hint().is_none());
+            e.handle(Input::Leave, e.now);
+            assert!(e.visible_hint().is_some());
+        }
+        e.failed("нет доступа к папке", e.now);
+        assert!(e.visible_hint().is_none());
+        e.tick(e.now + NOTICE_ERROR);
+        assert!(e.visible_hint().is_some());
+    }
+}
+
+#[test]
+fn save_copy_is_a_separate_output_with_and_without_edits() {
+    for file in [true, false] {
+        let mut e = open(Destination::Both, file);
+        let at_button = button(&e, Button::SaveCopy);
+        click(&mut e, at_button);
+        assert_eq!(e.take_requests(), [Request::SaveCopyAndClose]);
+        char(&mut e, 't');
+        click(&mut e, at(10.0, 10.0));
+        assert_eq!(e.enter_hint(), "Enter — принять текст");
+        e.insert_text("Редакция", e.now);
+        key(&mut e, Key::Char('s'), true, true);
+        assert_eq!(e.take_requests(), [Request::SaveCopyAndClose]);
+        assert!(!e.typing());
+        assert_eq!(e.enter_hint(), "Enter — в файл и буфер, затем закрыть");
+        e.failed("нет доступа к папке", e.now);
+        assert!(e.dirty());
+        ctrl(&mut e, 's');
+        assert_eq!(
+            e.take_requests(),
+            [Request::SaveAndClose {
+                file: true,
+                copy: true
+            }]
         );
     }
 }
@@ -528,9 +613,13 @@ fn copying_and_saving_close_the_editor() {
             e
         };
         for (c, b, want) in [('c', Button::Copy, copying), ('s', Button::Save, saving)] {
-            let want = [Request::SaveAndClose {
-                file: want.0,
-                copy: want.1,
+            let want = [if c == 's' && has_file && !edit {
+                Request::EnsureFileAndClose { copy: true }
+            } else {
+                Request::SaveAndClose {
+                    file: want.0,
+                    copy: want.1,
+                }
             }];
             let mut e = opened();
             ctrl(&mut e, c);
@@ -995,4 +1084,898 @@ fn hover_outlines_and_the_theme_switches() {
     );
     assert_eq!(e.window(), (1200, 800));
     assert_eq!(e.take_damage(), [Rect::new(0, 0, 1200, 800)]);
+}
+
+#[test]
+fn release_supplies_the_last_point_and_losing_focus_cancels_buttons() {
+    let mut e = editor();
+    let t = now(&e);
+    let (x, y) = at(20.0, 40.0);
+    e.handle(Input::Down { x, y, shift: false }, t);
+    e.handle(
+        Input::Up {
+            x: x + 120.0,
+            y,
+            shift: false,
+        },
+        t,
+    );
+    assert_eq!(
+        e.objects()[0].shape,
+        Shape::Arrow {
+            a: Pt::new(20.0, 40.0),
+            b: Pt::new(140.0, 40.0)
+        }
+    );
+    e.handle(
+        Input::Down {
+            x: x + 120.0,
+            y,
+            shift: false,
+        },
+        t,
+    );
+    e.handle(
+        Input::Move {
+            x: x + 100.0,
+            y,
+            shift: false,
+        },
+        t,
+    );
+    e.handle(
+        Input::Up {
+            x: x + 90.0,
+            y,
+            shift: false,
+        },
+        t,
+    );
+    assert_eq!(
+        e.objects()[0].shape,
+        Shape::Arrow {
+            a: Pt::new(20.0, 40.0),
+            b: Pt::new(110.0, 40.0)
+        }
+    );
+    for action in [
+        Button::Save,
+        Button::SaveCopy,
+        Button::Copy,
+        Button::Close,
+        Button::Undo,
+    ] {
+        let (x, y) = button(&e, action);
+        e.handle(Input::Down { x, y, shift: false }, t);
+        e.handle(Input::Blur, t);
+        e.handle(Input::Up { x, y, shift: false }, t);
+        assert!(e.take_requests().is_empty());
+        assert_eq!(e.objects().len(), 1);
+    }
+}
+
+fn press(e: &mut Editor, b: Button) {
+    let p = button(e, b);
+    click(e, p);
+}
+
+fn content(e: &Editor) -> &str {
+    e.selected_caption().unwrap().text.as_str()
+}
+
+#[test]
+fn text_is_editable_without_touching_neighboring_objects() {
+    let mut e = editor();
+    drag(&mut e, at(20.0, 30.0), at(120.0, 80.0));
+    let arrow = e.objects()[0].clone();
+    press(&mut e, Button::Tool(Tool::Text));
+    press(&mut e, Button::Color(4));
+    click(&mut e, at(45.0, 100.0));
+    assert!(e.typing());
+    for c in "Ёж, тест! VLAR №5".chars() {
+        e.handle(Input::Text(c), e.now);
+    }
+    assert_eq!(content(&e), "Ёж, тест! VLAR №5");
+    assert_eq!(e.tool(), Tool::Text);
+    key(&mut e, Key::Enter, false, false);
+    assert!(!e.typing() && e.take_requests().is_empty());
+    let caption = e.objects()[1].clone();
+    assert_eq!(caption.color, 4);
+    assert_eq!(e.objects()[0], arrow);
+    ctrl(&mut e, 'z');
+    assert_eq!(e.objects(), std::slice::from_ref(&arrow));
+    ctrl(&mut e, 'y');
+    assert_eq!(e.objects()[1], caption);
+    click(&mut e, at(60.0, 100.0));
+    assert!(e.typing());
+    ctrl(&mut e, 'a');
+    e.insert_text("Новая строка\r\nВторая!", e.now);
+    assert_eq!(content(&e), "Новая строка\nВторая!");
+    key(&mut e, Key::Escape, false, false);
+    assert_eq!(e.objects()[1], caption);
+    click(&mut e, at(60.0, 100.0));
+    ctrl(&mut e, 'a');
+    e.insert_text("Пример", e.now);
+    key(&mut e, Key::Left, false, true);
+    ctrl(&mut e, 'c');
+    assert_eq!(e.take_requests(), [Request::CopyText("р".into())]);
+    assert!(e.typing());
+    key(&mut e, Key::Backspace, false, false);
+    assert_eq!(content(&e), "Приме");
+    key(&mut e, Key::Left, false, false);
+    key(&mut e, Key::Delete, false, false);
+    key(&mut e, Key::Enter, false, true);
+    e.handle(Input::Text('Я'), e.now);
+    assert_eq!(content(&e), "Прим\nЯ");
+    key(&mut e, Key::Enter, false, false);
+    ctrl(&mut e, 'z');
+    assert_eq!(e.objects()[1], caption);
+    ctrl(&mut e, 'y');
+    assert_eq!(content(&e), "Прим\nЯ");
+    key(&mut e, Key::Delete, false, false);
+    assert_eq!(e.objects(), std::slice::from_ref(&arrow));
+    ctrl(&mut e, 'z');
+    assert_eq!(content(&e), "Прим\nЯ");
+    assert_eq!(e.objects()[0], arrow);
+}
+
+#[test]
+fn blank_text_is_not_an_edit_and_giant_paste_preserves_selection() {
+    let mut e = editor();
+    char(&mut e, 't');
+    click(&mut e, at(20.0, 70.0));
+    assert!(!e.dirty());
+    e.insert_text("  \r\n", e.now);
+    key(&mut e, Key::Enter, false, false);
+    assert!(!e.history.can_undo() && e.objects().is_empty());
+    click(&mut e, at(20.0, 70.0));
+    e.insert_text("42", e.now);
+    ctrl(&mut e, 'a');
+    e.insert_text(&"Я".repeat(4097), e.now);
+    assert_eq!(content(&e), "42");
+    assert_eq!(e.notice.as_ref().map(|n| n.notice), Some(Notice::TextLimit));
+    e.insert_text("ОК", e.now);
+    assert_eq!(content(&e), "ОК");
+    key(&mut e, Key::Enter, false, false);
+    click(&mut e, at(25.0, 70.0));
+    ctrl(&mut e, 'a');
+    key(&mut e, Key::Delete, false, false);
+    key(&mut e, Key::Enter, false, false);
+    assert!(e.objects().is_empty());
+    ctrl(&mut e, 'z');
+    assert_eq!(content(&e), "ОК");
+}
+
+#[test]
+fn text_style_move_and_resize_undo_as_individual_steps() {
+    let mut e = editor();
+    char(&mut e, 't');
+    click(&mut e, at(70.0, 80.0));
+    e.insert_text("Текст", e.now);
+    key(&mut e, Key::Enter, false, false);
+    let original = e.objects()[0].clone();
+    let mut states = vec![original];
+    for b in [
+        Button::Color(6),
+        Button::Larger,
+        Button::Outline,
+        Button::Shadow,
+    ] {
+        let pixels = e.result();
+        press(&mut e, b);
+        assert!(!same(&pixels, &e.result()), "{b:?}");
+        states.push(e.objects()[0].clone());
+    }
+    assert_eq!(
+        e.selected_caption().unwrap().style,
+        TextStyle {
+            size: 26,
+            outline: false,
+            shadow: true
+        }
+    );
+    char(&mut e, 'v');
+    let origin = e.selected_caption().unwrap().at;
+    drag(&mut e, at(80.0, 80.0), at(110.0, 90.0));
+    let moved = e.selected_caption().unwrap().at;
+    assert!(moved.dist(origin + Pt::new(30.0, 10.0)) < 0.01);
+    states.push(e.objects()[0].clone());
+    let handle = e.selected_caption().unwrap().bounds(e.k).max;
+    let next = handle + (handle - moved);
+    drag(&mut e, at(handle.x, handle.y), at(next.x, next.y));
+    assert_eq!(e.selected_caption().unwrap().style.size, 52);
+    states.push(e.objects()[0].clone());
+    for want in states.iter().rev().skip(1) {
+        ctrl(&mut e, 'z');
+        assert_eq!(&e.objects()[0], want);
+    }
+    for want in &states[1..] {
+        ctrl(&mut e, 'y');
+        assert_eq!(&e.objects()[0], want);
+    }
+}
+
+#[test]
+fn typing_save_drag_and_zoom_export_the_same_pixels_without_the_caret() {
+    use crate::image::{Compression, decode_png, encode_png};
+    for (dark, scale) in [(false, 1.0), (true, 2.0)] {
+        let mut e = editor();
+        e.k = scale;
+        e.handle(Input::Theme { dark }, e.now);
+        e.handle(
+            Input::Resize {
+                width: 960,
+                height: 600,
+                scale,
+            },
+            e.now,
+        );
+        let p = e.view.to_window(Pt::new(45.0, 100.0));
+        char(&mut e, 't');
+        click(&mut e, p);
+        e.insert_text("Тест!\nShot", e.now);
+        press(&mut e, Button::Shadow);
+        let result = e.result();
+        assert!(!same(&result, &image()));
+        e.take_damage();
+        let mut frame = full(&e);
+        for action in [Key::Left, Key::Up, Key::Down] {
+            key(&mut e, action, false, true);
+            repaint(&mut e, &mut frame);
+            let actual = full(&e);
+            // tiny-skia rounds a few antialiased glyph-edge pixels differently
+            // after a translation. The PNG round trip below is exact.
+            let mut off = 0;
+            let mut worst = 0;
+            for (p, q) in frame
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(actual.data().as_chunks::<4>().0)
+            {
+                let delta = (0..3).map(|i| p[i].abs_diff(q[i])).max().unwrap();
+                worst = worst.max(delta);
+                off += usize::from(delta > 2);
+            }
+            assert!(
+                off <= 24 && worst <= 16,
+                "{scale} {action:?}: {off} pixels off, worst {worst}"
+            );
+        }
+        e.handle(
+            Input::Zoom {
+                x: p.0,
+                y: p.1,
+                steps: 2,
+            },
+            e.now,
+        );
+        repaint(&mut e, &mut frame);
+        assert!(same(&frame, &full(&e)));
+        assert!(same(&result, &e.result()));
+        ctrl(&mut e, 's');
+        assert_eq!(
+            e.take_requests(),
+            [Request::SaveAndClose {
+                file: true,
+                copy: true
+            }]
+        );
+        assert!(!e.typing());
+        assert!(same(&result, &e.result()));
+        let mut bytes = vec![];
+        encode_png(
+            canvas_of(&mut e.result()).view(),
+            &mut bytes,
+            Compression::Fast,
+            None,
+        )
+        .unwrap();
+        let png = decode_png(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(result.data(), png.data.as_slice());
+        let drag = chrome::drag_out_rect(e.window(), scale);
+        let x = drag.x as f32 + 5.0;
+        let y = drag.y as f32 + 5.0;
+        e.handle(Input::Down { x, y, shift: false }, e.now);
+        e.handle(
+            Input::Move {
+                x: x + 40.0,
+                y,
+                shift: false,
+            },
+            e.now,
+        );
+        assert_eq!(e.take_requests(), [Request::DragFile]);
+        assert!(same(&result, &e.result()));
+    }
+}
+
+fn pixel(image: &Pixmap, x: i32, y: i32) -> [u8; 4] {
+    image.data().as_chunks::<4>().0[y as usize * image.width() as usize + x as usize]
+}
+
+#[test]
+fn redact_overwrites_bgra_even_at_the_last_row_and_column() {
+    let mut e = editor();
+    let original = e.snapshot();
+    char(&mut e, 'h');
+    assert_eq!(e.tool(), Tool::Redact);
+    assert!(e.button_rect(Button::Width(Width::M)).is_empty());
+    drag(&mut e, at(490., 330.), at(302.25, 218.75));
+    press(&mut e, Button::Color(4));
+    let c = objects::SWATCHES[4].color;
+    let mask = [c.b, c.g, c.r, 255];
+    let snapshot = e.snapshot();
+    let out = snapshot.render();
+    assert!(snapshot.matches(&e));
+    assert!(!original.matches(&e));
+    assert_eq!(out.data(), e.result().data());
+    for y in 0..300 {
+        for x in 0..400 {
+            let expected = if x >= 302 && y >= 218 {
+                mask
+            } else {
+                pixel(&e.image, x, y)
+            };
+            assert_eq!(pixel(&out, x, y), expected, "{x},{y}");
+        }
+    }
+    ctrl(&mut e, 'z');
+    assert_ne!(pixel(&e.result(), 399, 299), mask);
+    ctrl(&mut e, 'z');
+    assert!(original.matches(&e));
+    assert!(!e.dirty());
+    ctrl(&mut e, 'y');
+    ctrl(&mut e, 'y');
+    assert!(snapshot.matches(&e));
+    assert_eq!(out.data(), e.result().data());
+}
+
+#[test]
+fn redact_moves_resizes_and_undoes_without_fractional_edges() {
+    let mut e = editor();
+    press(&mut e, Button::Tool(Tool::Redact));
+    drag(&mut e, at(10., 10.), at(40., 40.));
+    let first = e.snapshot();
+    char(&mut e, 'v');
+    click(&mut e, at(37., 39.));
+    assert!(first.matches(&e));
+    drag(&mut e, at(25., 25.), at(45.75, 50.2));
+    assert_eq!(e.objects[0].bounds(1.).min, Pt::new(31., 35.));
+    let moved = e.snapshot();
+    drag(&mut e, at(62., 66.), at(97.1, 81.7));
+    assert_eq!(e.objects[0].bounds(1.).max, Pt::new(97., 82.));
+    ctrl(&mut e, 'z');
+    assert!(moved.matches(&e));
+    key(&mut e, Key::Right, false, false);
+    assert_eq!(e.objects[0].bounds(1.).min, Pt::new(32., 35.));
+    ctrl(&mut e, 'z');
+    ctrl(&mut e, 'z');
+    assert!(first.matches(&e));
+    drag(&mut e, at(25., 25.), at(-50., -50.));
+    let corner = e.objects[0].bounds(1.).min;
+    assert_eq!(corner, Pt::new(-15., -15.));
+    let c = objects::SWATCHES[6].color;
+    assert_eq!(pixel(&e.result(), 0, 0), [c.b, c.g, c.r, 255]);
+}
+
+#[test]
+fn crop_clips_existing_objects_and_preserves_coordinates_across_undo_zoom_and_nested_crops() {
+    let mut e = editor();
+    // A horizontal stroke crosses the crop edge and avoids zoom-dependent
+    // curve tessellation. Every exported pixel must equal the original slice.
+    char(&mut e, 'l');
+    drag(&mut e, at(20., 80.), at(210., 80.));
+    char(&mut e, 'h');
+    drag(&mut e, at(120., 120.), at(390., 250.));
+    let before = e.snapshot();
+    let original = before.render();
+    press(&mut e, Button::Tool(Tool::Crop));
+    assert!(e.button_rect(Button::Color(1)).is_empty());
+    drag(&mut e, at(299., 229.), at(100., 50.));
+    let cropped = e.snapshot();
+    assert!(e.dirty());
+    assert_eq!(e.tool(), Tool::Select);
+    assert_eq!(e.view.crop(), Rect::new(100, 50, 200, 180));
+    assert!(e.title().contains("200 × 180"));
+    assert!(!before.matches(&e));
+    let out = cropped.render();
+    assert_eq!((out.width(), out.height()), (200, 180));
+    assert_eq!(out.data(), e.result().data());
+    for y in 0..180 {
+        for x in 0..200 {
+            let p = pixel(&out, x, y);
+            let q = pixel(&original, x + 100, y + 50);
+            assert_eq!(p, q, "{x},{y}");
+        }
+    }
+    let shown = e.view.shown();
+    let frame = full(&e);
+    assert_eq!(pixel(&frame, shown.x, shown.y), pixel(&out, 0, 0));
+    assert_eq!(
+        pixel(&frame, shown.right() - 1, shown.bottom() - 1),
+        pixel(&out, 199, 179)
+    );
+    e.handle(
+        Input::Zoom {
+            x: 480.,
+            y: 322.,
+            steps: 2,
+        },
+        e.now,
+    );
+    let at_source = |p| e.view.to_window(p);
+    let a = at_source(Pt::new(199., 130.));
+    let b = at_source(Pt::new(249., 164.));
+    char(&mut e, 'c');
+    drag(&mut e, a, b);
+    let nested = e.snapshot();
+    assert_eq!(e.view.crop(), Rect::new(199, 130, 51, 35));
+    assert!(!cropped.matches(&e));
+    let mask = pixel(&out, 199, 179);
+    assert!(
+        e.result()
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == mask)
+    );
+    ctrl(&mut e, 'z');
+    assert!(cropped.matches(&e));
+    ctrl(&mut e, 'z');
+    assert!(before.matches(&e));
+    ctrl(&mut e, 'y');
+    ctrl(&mut e, 'y');
+    assert!(nested.matches(&e));
+}
+
+#[test]
+fn crop_gesture_damages_exactly_the_moving_outline_and_dim_and_can_be_cancelled() {
+    let mut e = private_editor();
+    char(&mut e, 'c');
+    let original = e.snapshot();
+    let mut frame = full(&e);
+    e.take_damage();
+    let t = e.now;
+    let (x, y) = at(100., 120.);
+    e.handle(Input::Down { x, y, shift: false }, t);
+    for (x, y) in [
+        at(110., 170.),
+        at(250., 220.),
+        at(280., 219.),
+        at(45., 280.),
+        at(-30., -20.),
+    ] {
+        e.handle(Input::Move { x, y, shift: false }, t);
+        assert!(original.matches(&e));
+        repaint(&mut e, &mut frame);
+        assert!(same(&frame, &full(&e)), "{x},{y}");
+    }
+    key(&mut e, Key::Enter, false, false);
+    ctrl(&mut e, 's');
+    ctrl(&mut e, 'c');
+    key(&mut e, Key::Escape, false, false);
+    e.handle(Input::Up { x, y, shift: false }, t);
+    assert!(e.take_requests().is_empty());
+    assert!(!e.dirty());
+    assert!(e.crop_preview().is_none());
+    repaint(&mut e, &mut frame);
+    assert!(same(&frame, &full(&e)));
+    click(&mut e, at(10., 10.));
+    assert!(!e.dirty());
+    drag(&mut e, at(120., 90.), at(420., 320.));
+    assert!(e.dirty());
+    assert_eq!(e.view.crop(), Rect::new(120, 90, 280, 210));
+    ctrl(&mut e, 'z');
+    assert!(original.matches(&e));
+    assert!(!e.dirty());
+}
+
+#[test]
+fn private_editor_closes_without_output_and_honours_only_confirmed_destinations() {
+    for dest in [Destination::Clipboard, Destination::File, Destination::Both] {
+        let mut e = Editor::new_private(options(dest, true), Instant::now());
+        assert!(e.is_private() && !e.has_file && e.tool() == Tool::Redact);
+        assert!(e.title().contains("Сначала правки"));
+        assert!(e.enter_hint().contains("Esc"));
+        drag(&mut e, at(10., 20.), at(150., 160.));
+        assert!(e.take_requests().is_empty());
+        key(&mut e, Key::Enter, false, false);
+        assert_eq!(
+            e.take_requests(),
+            [Request::SaveAndClose {
+                file: dest.file(),
+                copy: dest.clipboard()
+            }]
+        );
+    }
+    for (shortcut, button, want) in [
+        (
+            (Key::Char('c'), true, false),
+            Button::Copy,
+            Request::SaveAndClose {
+                file: false,
+                copy: true,
+            },
+        ),
+        (
+            (Key::Char('s'), true, false),
+            Button::Save,
+            Request::SaveAndClose {
+                file: true,
+                copy: false,
+            },
+        ),
+        (
+            (Key::Char('s'), true, true),
+            Button::SaveCopy,
+            Request::SaveCopyAndClose,
+        ),
+        ((Key::Escape, false, false), Button::Close, Request::Close),
+    ] {
+        for use_button in [false, true] {
+            let mut e = private_editor();
+            drag(&mut e, at(10., 20.), at(150., 160.));
+            if use_button {
+                press(&mut e, button);
+            } else {
+                key(&mut e, shortcut.0, shortcut.1, shortcut.2);
+            }
+            assert_eq!(e.take_requests().as_slice(), std::slice::from_ref(&want));
+        }
+    }
+    let mut e = private_editor();
+    drag(&mut e, at(10., 20.), at(150., 160.));
+    key(&mut e, Key::Char('c'), true, true);
+    key(&mut e, Key::Enter, true, false);
+    e.handle(Input::Blur, e.now);
+    assert!(e.take_requests().is_empty());
+    e.handle(Input::Close, e.now);
+    assert_eq!(e.take_requests(), [Request::Close]);
+}
+
+#[test]
+fn private_editor_never_copies_a_caption_or_commits_a_cancelled_gesture() {
+    let mut e = private_editor();
+    let (x, y) = at(110., 80.);
+    e.handle(Input::Down { x, y, shift: false }, e.now);
+    e.handle(
+        Input::Move {
+            x: x + 100.,
+            y: y + 50.,
+            shift: false,
+        },
+        e.now,
+    );
+    ctrl(&mut e, 'c');
+    key(&mut e, Key::Escape, false, false);
+    e.handle(Input::Up { x, y, shift: false }, e.now);
+    assert!(!e.dirty());
+    char(&mut e, 't');
+    click(&mut e, (x, y));
+    e.insert_text("секрет", e.now);
+    ctrl(&mut e, 'c');
+    ctrl(&mut e, 'a');
+    ctrl(&mut e, 'c');
+    assert!(e.typing());
+    assert!(e.take_requests().is_empty());
+    key(&mut e, Key::Escape, false, false);
+    assert!(!e.typing() && !e.dirty());
+    assert!(e.take_requests().is_empty());
+    key(&mut e, Key::Escape, false, false);
+    assert_eq!(e.take_requests(), [Request::Close]);
+}
+
+#[test]
+fn private_drag_requires_motion_before_release_and_never_issues_secondary_output() {
+    let mut e = private_editor();
+    drag(&mut e, at(15., 25.), at(160., 110.));
+    let r = chrome::drag_out_rect(e.window(), 1.);
+    let (x, y) = (r.x as f32 + 5., r.y as f32 + 5.);
+    let down = Input::Down { x, y, shift: false };
+    let movement = Input::Move {
+        x: x + 80.,
+        y,
+        shift: false,
+    };
+    let up = Input::Up {
+        x: x + 80.,
+        y,
+        shift: false,
+    };
+    let t = e.now;
+    for event in [down, up, down, Input::Blur, movement, up, down] {
+        e.handle(event, t);
+    }
+    ctrl(&mut e, 's');
+    key(&mut e, Key::Escape, false, false);
+    e.handle(movement, t);
+    e.handle(up, t);
+    assert!(e.take_requests().is_empty());
+    for dropped in [false, true] {
+        e.handle(down, t);
+        e.handle(movement, t);
+        assert_eq!(e.take_requests(), [Request::DragFile]);
+        e.handle(Input::Blur, t);
+        e.handle(Input::DragEnded { dropped }, t);
+        if dropped {
+            assert_eq!(e.take_requests(), [Request::Close]);
+        } else {
+            assert!(e.take_requests().is_empty());
+        }
+    }
+}
+
+#[test]
+fn scaled_down_redactions_cover_the_entire_pointer_pixel_at_every_edge() {
+    for zoom in [0.1, 0.33, 0.5, 0.67, 1.] {
+        let mut e = private_editor();
+        e.view.zoom_at(zoom, 480., 322.);
+        e.tick(e.now);
+        let shown = e.view.shown();
+        let top = (shown.x as f32, shown.y as f32);
+        let bottom = ((shown.right() - 1) as f32, (shown.bottom() - 1) as f32);
+        char(&mut e, 'c');
+        click(&mut e, top);
+        assert!(!e.dirty());
+        char(&mut e, 'h');
+        drag(&mut e, bottom, top);
+        let mask = objects::SWATCHES[6].color;
+        let expected = [mask.b, mask.g, mask.r, 255];
+        let out = e.snapshot().render();
+        assert!(
+            out.data().as_chunks::<4>().0.iter().all(|p| *p == expected),
+            "{zoom}"
+        );
+    }
+}
+
+#[test]
+fn crop_and_redaction_follow_displayed_pixels_at_fractional_zoom() {
+    // At 150%, display column 31 samples source column 21, not column 20.
+    // At 50% a fractional pointer x still touches an entire two-pixel footprint.
+    for (zoom, start, end, src) in [
+        (1.5, 31.0, 61.0, Rect::new(21, 21, 21, 21)),
+        (0.5, 31.75, 61.75, Rect::new(62, 62, 62, 62)),
+    ] {
+        let mut e = private_editor();
+        e.view.zoom_at(zoom, 480., 322.);
+        e.tick(e.now);
+        let shown = e.view.shown();
+        let p = |d: f32| (shown.x as f32 + d, shown.y as f32 + d);
+        drag(&mut e, p(end), p(start));
+        let out = e.snapshot().render();
+        let c = objects::SWATCHES[6].color;
+        let mask = [c.b, c.g, c.r, 255];
+        assert_eq!(
+            pixel(&out, src.right() - 1, src.bottom() - 1),
+            mask,
+            "{zoom}"
+        );
+        assert_eq!(pixel(&out, src.x, src.y), mask, "{zoom}");
+        assert_eq!(
+            pixel(&out, src.x - 1, src.y),
+            pixel(&e.image, src.x - 1, src.y)
+        );
+        ctrl(&mut e, 'z');
+        char(&mut e, 'c');
+        drag(&mut e, p(start), p(end));
+        assert_eq!(e.view.crop(), src, "{zoom}");
+        assert_eq!(pixel(&e.result(), 0, 0), pixel(&e.image, src.x, src.y));
+    }
+}
+
+#[test]
+fn click_inside_a_handle_does_not_change_the_document() {
+    for tool in ['t', 'a', 'r'] {
+        let mut e = editor();
+        char(&mut e, tool);
+        if tool == 't' {
+            click(&mut e, at(40., 40.));
+            e.insert_text("A", e.now);
+            key(&mut e, Key::Enter, false, false);
+        } else {
+            drag(&mut e, at(100., 100.), at(40., 40.));
+        }
+        let original = e.snapshot();
+        let point = e.objects[0].handles_at(e.k)[0].1;
+        let (x, y) = e.view.to_window(point);
+        click(&mut e, (x - 4., y - 4.));
+        assert!(original.matches(&e), "{tool}");
+        ctrl(&mut e, 'z');
+        assert!(e.objects.is_empty());
+    }
+}
+
+#[test]
+fn magnified_mask_does_not_hide_unredacted_neighboring_pixels() {
+    let mut e = private_editor();
+    e.view.zoom_at(1.5, 480., 322.);
+    e.tick(e.now);
+    let shown = e.view.shown();
+    let p = |d: i32| ((shown.x + d) as f32, (shown.y + d) as f32);
+    drag(&mut e, p(30), p(60));
+    char(&mut e, 'h'); // deselect so there are no handles or selection outline
+    let frame = full(&e);
+    let export = e.result();
+    for d in 27..=65 {
+        let src = (d * 2 + 1) / 3;
+        assert_eq!(
+            pixel(&frame, shown.x + d, shown.y + 45),
+            pixel(&export, src, 30),
+            "column {d}"
+        );
+        assert_eq!(
+            pixel(&frame, shown.x + 45, shown.y + d),
+            pixel(&export, 30, src),
+            "row {d}"
+        );
+    }
+}
+
+#[test]
+fn view_changes_with_a_stationary_handle_do_not_uncover_source_pixels() {
+    let mut e = private_editor();
+    drag(&mut e, at(50., 100.), at(349., 199.));
+    let covered = e.snapshot();
+    let (x, y) = at(350., 150.);
+    e.handle(Input::Down { x, y, shift: false }, e.now);
+    e.handle(Input::Zoom { x, y, steps: 1 }, e.now);
+    assert_eq!(e.zoom(), 1.5);
+    assert_eq!(e.objects[0].bounds(e.k).max.x, 350.);
+    e.handle(Input::Up { x, y, shift: false }, e.now);
+    assert!(covered.matches(&e));
+    ctrl(&mut e, 'z');
+    assert!(e.objects.is_empty());
+}
+
+#[test]
+fn move_and_resize_resume_with_only_the_actual_motion_in_the_new_view() {
+    for (x0, handle) in [(350., true), (250., false)] {
+        let mut e = private_editor();
+        drag(&mut e, at(50., 100.), at(349., 199.));
+        char(&mut e, 'v');
+        let covered = e.snapshot();
+        let (x, y) = at(x0, 150.);
+        e.handle(Input::Down { x, y, shift: false }, e.now);
+        e.handle(
+            Input::Move {
+                x: x - 10.,
+                y,
+                shift: false,
+            },
+            e.now,
+        );
+        let dragged = e.snapshot();
+        assert_eq!(e.objects[0].bounds(e.k).max.x, 340.);
+        let x = x - 10.;
+        for event in [
+            Input::Zoom { x, y, steps: 3 },
+            Input::Scroll { dx: 32., dy: -14. },
+            Input::Resize {
+                width: 1020,
+                height: 650,
+                scale: 1.25,
+            },
+            Input::Move { x, y, shift: false },
+        ] {
+            e.handle(event, e.now);
+            assert!(dragged.matches(&e), "{event:?}");
+        }
+        assert_eq!(e.zoom(), 3.);
+        // The last physical movement can arrive only with button-up.
+        e.handle(
+            Input::Up {
+                x: x + 15.,
+                y,
+                shift: false,
+            },
+            e.now,
+        );
+        let bounds = e.objects[0].bounds(e.k);
+        assert_eq!(bounds.max.x, 345.);
+        assert_eq!(bounds.min.x, if handle { 50. } else { 45. });
+        assert_eq!(bounds.min.y, 100.);
+        ctrl(&mut e, 'z');
+        assert!(covered.matches(&e));
+    }
+}
+
+#[test]
+fn releasing_a_stationary_draw_or_crop_after_resize_keeps_the_last_source_pixels() {
+    for tool in ['h', 'c', 'a'] {
+        let mut e = private_editor();
+        char(&mut e, tool);
+        let (x, y) = at(315., 195.);
+        // A four-pixel arrow was already large enough when drawn at 100%.
+        let a = if tool == 'a' {
+            at(311., 195.)
+        } else {
+            at(130., 80.)
+        };
+        e.handle(
+            Input::Down {
+                x: a.0,
+                y: a.1,
+                shift: false,
+            },
+            e.now,
+        );
+        let motion = Input::Move { x, y, shift: false };
+        e.handle(motion, e.now);
+        let snapshot = e.snapshot();
+        e.handle(
+            Input::Resize {
+                width: 620,
+                height: 360,
+                scale: 1.5,
+            },
+            e.now,
+        );
+        e.handle(motion, e.now);
+        assert!(snapshot.matches(&e));
+        e.handle(Input::Up { x, y, shift: false }, e.now);
+        if tool == 'c' {
+            assert_eq!(e.view.crop(), Rect::new(130, 80, 186, 116));
+        } else {
+            assert!(snapshot.matches(&e));
+        }
+        assert!(e.dirty());
+        ctrl(&mut e, 'z');
+        assert!(!e.dirty());
+    }
+}
+
+#[test]
+fn a_stationary_text_selection_does_not_change_with_the_window() {
+    let mut e = private_editor();
+    char(&mut e, 't');
+    let (x, y) = at(100., 120.);
+    click(&mut e, (x, y));
+    e.insert_text("проверить номер заказа", e.now);
+    e.handle(Input::Down { x, y, shift: false }, e.now);
+    let x = x + 80.;
+    e.handle(Input::Move { x, y, shift: false }, e.now);
+    let selection = e.writing.as_ref().unwrap().selection();
+    assert!(!selection.is_empty());
+    e.handle(
+        Input::Resize {
+            width: 1100,
+            height: 650,
+            scale: 1.,
+        },
+        e.now,
+    );
+    e.handle(Input::Blur, e.now);
+    assert_eq!(e.writing.as_ref().unwrap().selection(), selection);
+}
+
+#[test]
+fn editing_a_cropped_caption_does_not_bring_hidden_text_back() {
+    let mut e = private_editor();
+    char(&mut e, 't');
+    click(&mut e, at(20., 80.));
+    e.insert_text("секрет · подпись", e.now);
+    key(&mut e, Key::Enter, false, false);
+    let origin = e.selected_caption().unwrap().at;
+    char(&mut e, 'c');
+    drag(&mut e, at(120., 30.), at(399., 290.));
+    let cropped = e.snapshot();
+    char(&mut e, 't');
+    let p = e.view.to_window(Pt::new(145., 80.));
+    click(&mut e, p);
+    assert_eq!(content(&e), "секрет · подпись");
+    key(&mut e, Key::Left, true, false);
+    key(&mut e, Key::Backspace, false, false);
+    assert!(cropped.matches(&e));
+    press(&mut e, Button::Shadow);
+    assert_eq!(e.selected_caption().unwrap().at, origin);
+    key(&mut e, Key::Right, true, false);
+    e.insert_text("!", e.now);
+    assert_eq!(e.selected_caption().unwrap().at, origin);
+    key(&mut e, Key::Enter, false, false);
+    ctrl(&mut e, 'z');
+    assert!(cropped.matches(&e));
 }

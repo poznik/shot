@@ -12,24 +12,25 @@ pub fn run() {
     };
     let mut session: Option<Session> = None;
     loop {
-        app.serve_windows();
+        app.serve_windows(session.is_some());
         match sys::next_event() {
             Event::Quit => break,
             Event::Folder => app.reload_settings(),
+            Event::Theme => app.refresh_theme(),
+            Event::DisplaysChanged => app.previews.refresh_displays(),
             Event::Activated => {
                 app.check_permission();
             }
             Event::Hotkey { queued_ms } if session.is_none() => {
                 session = Session::start(&mut app, queued_ms);
             }
-            Event::Tray(TrayEvent::Capture) if session.is_none() => {
-                session = Session::start(&mut app, 0);
+            Event::Tray(TrayEvent::Capture(mode)) if session.is_none() => {
+                session = Session::start_mode(&mut app, 0, mode);
             }
             Event::Tray(TrayEvent::Menu(at)) if session.is_none() => app.menu(at),
-            Event::Tray(TrayEvent::Wake) => app.open_settings(),
+            Event::Tray(TrayEvent::Wake) => app.request_settings(),
             Event::Preview(event) => {
                 app.previews.handle(event);
-                app.open_editors();
             }
             Event::Overlay(event) => {
                 if let Some(s) = session.as_mut()

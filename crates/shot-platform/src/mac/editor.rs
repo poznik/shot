@@ -19,7 +19,7 @@ use objc2::rc::Retained;
 use objc2::{ClassType, MainThreadMarker, Message, msg_send, sel};
 use objc2_app_kit::{
     NSAppearanceCustomization, NSCursor, NSEvent, NSEventModifierFlags, NSEventType, NSWindow,
-    NSWindowStyleMask,
+    NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_foundation::{NSSize, NSString};
 use shot_core::editor::objects::Axis;
@@ -33,8 +33,8 @@ use super::monitors::screens;
 use super::pump::{Intercepted, register, set_timer, unregister};
 use super::titled::{self, Note, Parts, Surface, appearance};
 
-/// The content never gets smaller than this, points: the toolbar fits at 960.
-const MIN_SIZE: (f64, f64) = (960.0, 600.0);
+/// Smallest content area, in points, with the two-row toolbar.
+const MIN_SIZE: (f64, f64) = (580.0, 360.0);
 /// How far a line of a mouse wheel scrolls, points; Chromium's step on macOS.
 const LINE_SCROLL: f64 = 40.0;
 /// A zoom step: so far a trackpad scrolls with ⌘, points, or so much a pinch magnifies.
@@ -50,6 +50,8 @@ thread_local! {
 
 pub enum WindowEvent {
     Input(Input),
+    /// An explicit paste while typing, laid out and drawn as one change.
+    Paste(String),
     /// The time set with [`EditorWindow::set_timer`] has come.
     Timer,
     /// The drag of [`EditorWindow::drag_file`] is over, or did not start: tell the editor
@@ -66,6 +68,7 @@ pub trait EditorHandler {
 /// An open window, by its window number.
 struct Entry {
     parts: Parts,
+    private: bool,
     flags: Rc<Flags>,
     /// `None` while the handler runs.
     host: Option<Box<Host>>,
@@ -90,11 +93,14 @@ struct Flags {
     zoom: Cell<f64>,
     dark: Cell<bool>,
     follow_system: Cell<bool>,
+    /// A text object's caret owns printable keys instead of the tool shortcuts.
+    typing: Cell<bool>,
     closing: Cell<bool>,
     /// The file to drag once the handler returns, and what the drag shows.
-    drag: RefCell<Option<(PathBuf, Option<DragImage>)>>,
+    drag: RefCell<Option<(u64, PathBuf, Option<DragImage>)>>,
     /// The last press or drag of the mouse: a drag starts from it.
     mouse: RefCell<Option<Retained<NSEvent>>>,
+    press: Cell<u64>,
     /// AppKit runs a drag out of the window.
     dragging: Cell<bool>,
 }
@@ -129,8 +135,12 @@ impl EditorRef {
         set_theme(self.0, &flags, dark);
     }
 
-    /// Closes the window as its close button does, before returning: edits are saved first, and
-    /// when that fails the window stays, in front.
+    /// Process completed editor I/O on the UI thread, just like a timer firing.
+    pub fn poll(&self) {
+        dispatch(self.0, WindowEvent::Timer);
+    }
+
+    /// Requests the same close as the title bar. The editor stays open during a save.
     pub fn ask_close(&self) {
         dispatch(self.0, WindowEvent::Input(Input::Close));
         let ns = EDITORS.with_borrow(|list| {
@@ -162,6 +172,16 @@ pub(super) fn any_open() -> bool {
     EDITORS.with_borrow(|list| !list.is_empty())
 }
 
+/// Include windows whose handler is temporarily out of the registry during dispatch.
+pub(super) fn private_windows() -> Vec<u32> {
+    EDITORS.with_borrow(|list| {
+        list.iter()
+            .filter(|entry| entry.private)
+            .map(|entry| entry.parts.id as u32)
+            .collect()
+    })
+}
+
 /// The system theme is now `dark` or not: the editors that follow it are told.
 pub(super) fn system_theme(dark: bool) {
     let following: Vec<(isize, Rc<Flags>)> = EDITORS.with_borrow(|list| {
@@ -184,6 +204,7 @@ impl EditorWindow {
         _scale: f32,
         dark: bool,
         follow_system: bool,
+        private: bool,
         handler: Box<dyn EditorHandler>,
     ) -> Result<EditorRef, Error> {
         let mtm = MainThreadMarker::new().ok_or_else(|| Error::new("not the main thread"))?;
@@ -207,6 +228,9 @@ impl EditorWindow {
             .ns
             .setContentMinSize(NSSize::new(MIN_SIZE.0, MIN_SIZE.1));
         let (id, ns) = (parts.id, parts.ns.clone());
+        if private {
+            ns.setSharingType(NSWindowSharingType::None);
+        }
         let flags = Rc::new(Flags {
             pending: RefCell::new(VecDeque::new()),
             resize: Cell::new(false),
@@ -216,9 +240,11 @@ impl EditorWindow {
             zoom: Cell::new(0.0),
             dark: Cell::new(dark),
             follow_system: Cell::new(follow_system),
+            typing: Cell::new(false),
             closing: Cell::new(false),
             drag: RefCell::new(None),
             mouse: RefCell::new(None),
+            press: Cell::new(0),
             dragging: Cell::new(false),
         });
         let window = EditorWindow {
@@ -230,12 +256,16 @@ impl EditorWindow {
         EDITORS.with_borrow_mut(|list| {
             list.push(Entry {
                 parts,
+                private,
                 flags,
                 host: Some(Box::new(Host { window, handler })),
             })
         });
         resized(id);
         titled::show(mtm, &ns);
+        if private {
+            super::capture::refresh_displays();
+        }
         Ok(EditorRef(id))
     }
 
@@ -264,6 +294,16 @@ impl EditorWindow {
         self.ns.setTitle(&NSString::from_str(title));
     }
 
+    pub fn set_typing(&self, typing: bool) {
+        self.flags.typing.set(typing);
+    }
+
+    pub fn set_edited(&self, edited: bool) {
+        if self.ns.isDocumentEdited() != edited {
+            self.ns.setDocumentEdited(edited);
+        }
+    }
+
     pub fn set_cursor(&self, cursor: Cursor) {
         self.flags.cursor.set(cursor);
         if self.flags.inside.get() {
@@ -281,12 +321,21 @@ impl EditorWindow {
         self.flags.closing.set(true);
     }
 
+    /// Only start dragging for the same press that requested the export. AppKit
+    /// can report the physical release before the queue delivers LeftMouseUp.
+    pub fn drag_gesture(&self) -> Option<u64> {
+        (self.flags.mouse.borrow().is_some()
+            && self.ns.isKeyWindow()
+            && NSEvent::pressedMouseButtons() & 1 != 0)
+            .then(|| self.flags.press.get())
+    }
+
     /// Drags the file at `path` out of the window once the handler returns, as Finder does, with
     /// `image` under the cursor; ask while the left button is down. The handler gets
     /// [`WindowEvent::DragEnded`] when the drag is over; meanwhile its other events come as usual.
     pub fn drag_file(&self, path: &Path, image: Option<BgrxView>) {
         let image = image.and_then(|i| DragImage::new(i, self.scale()));
-        *self.flags.drag.borrow_mut() = Some((path.to_path_buf(), image));
+        *self.flags.drag.borrow_mut() = Some((self.flags.press.get(), path.to_path_buf(), image));
     }
 }
 
@@ -380,6 +429,9 @@ fn dispatch(id: isize, event: WindowEvent) {
         host.handler.event(&mut host.window, e);
     }
     if flags.closing.get() {
+        if flags.dragging.replace(false) {
+            drag::abandon(drag::Owner::Editor(id));
+        }
         let entry = EDITORS.with_borrow_mut(|list| {
             let i = list.iter().position(|e| e.parts.id == id)?;
             Some(list.remove(i))
@@ -399,8 +451,15 @@ fn dispatch(id: isize, event: WindowEvent) {
         resized(id);
     }
     let drag = flags.drag.borrow_mut().take();
-    if let Some((path, image)) = drag {
-        start_drag(id, &flags, &path, image.as_ref());
+    if let Some((press, path, image)) = drag {
+        if flags.press.get() == press && NSEvent::pressedMouseButtons() & 1 != 0 {
+            start_drag(id, &flags, &path, image.as_ref());
+        } else {
+            dispatch(
+                id,
+                WindowEvent::DragEnded(Ok((false, "released before the drag".into()))),
+            );
+        }
     }
 }
 
@@ -505,6 +564,11 @@ pub(crate) fn intercept(event: &NSEvent) -> Intercepted {
             _ => {}
         }
     }
+    if kind == NSEventType::LeftMouseDown {
+        flags.press.set(flags.press.get().wrapping_add(1));
+    } else if kind == NSEventType::LeftMouseUp {
+        flags.mouse.take();
+    }
     if matches!(
         kind,
         NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged
@@ -577,16 +641,44 @@ pub(crate) fn intercept(event: &NSEvent) -> Intercepted {
             zoom(&flags, x, y, event.magnification() / ZOOM_PINCH)
                 .map_or(Intercepted::Swallow, send)
         }
-        NSEventType::KeyDown => match key_of(event.keyCode()) {
-            Some(key) => send(Input::Key {
-                key,
-                ctrl: cmd,
-                shift,
-            }),
-            None => Intercepted::Swallow,
-        },
+        NSEventType::KeyDown => {
+            let key = key_of(event.keyCode());
+            let typing = flags.typing.get();
+            // Holding Enter to end text input must never confirm the whole
+            // capture. Likewise a held Escape cancels only one operation.
+            if event.isARepeat() && one_shot_action(key, cmd) {
+                return Intercepted::Swallow;
+            }
+            if typing && cmd && key == Some(Key::Char('v')) {
+                if let Some(text) = super::clipboard::pasted_text()
+                    && !text.is_empty()
+                    && flags.typing.get()
+                {
+                    dispatch(id, WindowEvent::Paste(text));
+                }
+                return Intercepted::Swallow;
+            }
+            if wants_text(typing, cmd, key) {
+                // AppKit already applied the active layout, Shift, Option and Caps Lock.
+                // Never fall back to a US shortcut for an empty dead key or punctuation.
+                if let Some(text) = event.characters() {
+                    for c in printable(&text.to_string()) {
+                        send(Input::Text(c));
+                    }
+                }
+                return Intercepted::Swallow;
+            }
+            match key {
+                Some(key) => send(Input::Key {
+                    key,
+                    ctrl: cmd,
+                    shift,
+                }),
+                None => Intercepted::Swallow,
+            }
+        }
         NSEventType::KeyUp => match key_of(event.keyCode()) {
-            Some(key @ Key::Space) => send(Input::KeyUp { key, shift }),
+            Some(key @ Key::Space) if !flags.typing.get() => send(Input::KeyUp { key, shift }),
             _ => Intercepted::Swallow,
         },
         NSEventType::FlagsChanged => match event.keyCode() {
@@ -615,6 +707,21 @@ pub(crate) fn intercept(event: &NSEvent) -> Intercepted {
         }
         _ => Intercepted::Pass,
     }
+}
+
+fn wants_text(typing: bool, cmd: bool, key: Option<Key>) -> bool {
+    typing && !cmd && matches!(key, None | Some(Key::Char(_) | Key::Space))
+}
+
+fn one_shot_action(key: Option<Key>, cmd: bool) -> bool {
+    matches!(key, Some(Key::Enter | Key::Escape))
+        || cmd && matches!(key, Some(Key::Char('c' | 's')))
+}
+
+fn printable(text: &str) -> impl Iterator<Item = char> + '_ {
+    // AppKit's function keys occupy a private Unicode range.
+    text.chars()
+        .filter(|c| !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(c))
 }
 
 /// Adds `amount` steps of zoom input; a zoom event once it makes whole steps.
@@ -705,6 +812,34 @@ pub(crate) fn press_close() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_key_cannot_confirm_a_capture_after_finishing_text_or_a_gesture() {
+        assert!(one_shot_action(Some(Key::Enter), false));
+        assert!(one_shot_action(Some(Key::Escape), false));
+        for key in [Key::Char('c'), Key::Char('s')] {
+            assert!(one_shot_action(Some(key), true));
+            assert!(!one_shot_action(Some(key), false));
+        }
+        assert!(!one_shot_action(Some(Key::Backspace), false));
+        assert!(!one_shot_action(Some(Key::Left), false));
+    }
+
+    #[test]
+    fn typing_follows_the_layout_and_keeps_navigation_as_keys() {
+        for key in [key_of(0x00), key_of(0x31), key_of(0x1B)] {
+            assert!(wants_text(true, false, key));
+            assert!(!wants_text(false, false, key));
+            assert!(!wants_text(true, true, key));
+        }
+        for code in [0x24, 0x35, 0x33, 0x75, 0x7B, 0x7C, 0x7D, 0x7E] {
+            assert!(!wants_text(true, false, key_of(code)));
+        }
+        assert_eq!(
+            printable("Ёж. Hi! №1\r\u{f700}\u{7f}").collect::<String>(),
+            "Ёж. Hi! №1"
+        );
+    }
 
     #[test]
     fn letters_and_digits_go_by_their_place() {

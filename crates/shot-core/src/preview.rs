@@ -19,10 +19,13 @@ use crate::theme::{
 };
 
 const CARD_W: f32 = 248.0;
+const NOTICE_W: f32 = 324.0;
+const NOTICE_H: f32 = 42.0;
 const PAD: f32 = 4.0;
 const BOX_W: f32 = 240.0;
 const BOX_MIN_H: f32 = 64.0;
 const STATUS_H: f32 = 28.0;
+const RETRY_H: f32 = 34.0;
 const STATUS_LEFT: f32 = 8.0;
 const ICON: f32 = 16.0;
 const ICON_GAP: f32 = 6.0;
@@ -90,9 +93,43 @@ pub enum Side {
     Right,
 }
 
+/// Keep pending captures and their windows in the same column after a display
+/// change. Prefer the previous work area, then overlap, then the nearest corner.
+pub fn display_for(
+    previous: Rect,
+    side: Side,
+    displays: impl IntoIterator<Item = (Rect, f32)>,
+) -> Option<(Rect, f32)> {
+    let x = match side {
+        Side::Left => previous.x,
+        Side::Right => previous.right() - 1,
+    };
+    nearest_display(previous, Point::new(x, previous.bottom() - 1), displays)
+}
+
+fn nearest_display(
+    previous: Rect,
+    anchor: Point,
+    displays: impl IntoIterator<Item = (Rect, f32)>,
+) -> Option<(Rect, f32)> {
+    displays
+        .into_iter()
+        .filter(|(work, scale)| !work.is_empty() && scale.is_finite() && *scale > 0.0)
+        .max_by_key(|(work, _)| {
+            (
+                *work == previous,
+                work.intersect(&previous).map_or(0, |r| r.area()),
+                -work.distance_sq(anchor),
+            )
+        })
+}
+
 /// What the card says under the thumbnail.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
+    Pending(&'static str),
+    Info(&'static str),
+    Warning(&'static str),
     CopiedAndSaved,
     Copied,
     /// Saved into `folder`, as the user knows it (`Pictures\Shot`).
@@ -107,7 +144,7 @@ pub enum Status {
 impl Status {
     /// Only a failure stays until the user closes it.
     pub fn stays(&self) -> bool {
-        matches!(self, Status::Failed { .. })
+        matches!(self, Status::Failed { .. } | Status::Warning(_))
     }
 }
 
@@ -122,6 +159,24 @@ pub fn failure_reason(e: &io::Error) -> &'static str {
     }
 }
 
+/// Available only while we still have the original capture.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Recovery {
+    Copy,
+    Save,
+    Both,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CardAction {
+    Open,
+    Close,
+    Pin,
+    Retry,
+    ChooseFolder,
+    Ignore,
+}
+
 /// One card's content.
 pub struct Card {
     pub geometry: Geometry,
@@ -131,6 +186,15 @@ pub struct Card {
     /// What a click does, shown on hover instead of the status; `None` when a click only closes
     /// the card.
     pub action: Option<&'static str>,
+    /// None for notices and unavailable captures. A pinned card always
+    /// shows its unpin action; all other cards show it only on hover.
+    pub pin: Option<bool>,
+    recovery: Option<Recovery>,
+    monitor: Option<String>,
+    capture_size: (u32, u32),
+    /// Only allocated on a DPI change. Always resample the first thumbnail
+    /// so repeated display changes don't progressively blur the image.
+    first_thumb: Option<Box<Pixmap>>,
 }
 
 impl Card {
@@ -151,7 +215,207 @@ impl Card {
             thumb,
             status,
             action,
+            pin: None,
+            recovery: None,
+            monitor: None,
+            capture_size: (image.width, image.height),
+            first_thumb: None,
         })
+    }
+
+    /// A compact warning when there is no capture to show.
+    pub fn notice(scale: f32, message: &'static str) -> Option<Self> {
+        let mut geometry = Geometry::of(1, 1, scale);
+        geometry.width = scaled(NOTICE_W, scale);
+        geometry.height = scaled(NOTICE_H, scale);
+        geometry.frame = Rect::new(0, 0, 0, 0);
+        Some(Self {
+            geometry,
+            thumb: Pixmap::new(1, 1)?,
+            status: Status::Warning(message),
+            action: None,
+            pin: None,
+            recovery: None,
+            monitor: None,
+            capture_size: (0, 0),
+            first_thumb: None,
+        })
+    }
+
+    /// Use the same one-based order as the capture batch, never the current stack slot.
+    pub fn identify_monitor(&mut self, number: usize, image: &BgrxView) {
+        self.monitor = Some(format!(
+            "Экран {number} · {} × {}",
+            image.width, image.height
+        ));
+    }
+
+    /// Fit a thumbnail delivered at the old DPI, including any recovery buttons.
+    /// A small remote desktop can require less than the normal OS scale.
+    pub fn fit(&mut self, work: Rect, scale: f32) -> bool {
+        if work.is_empty() || !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        if self.geometry.frame.is_empty() {
+            let scale = scale
+                .min(work.width as f32 / (NOTICE_W + MARGIN))
+                .min(work.height as f32 / (NOTICE_H + MARGIN));
+            if self.geometry.scale == scale {
+                return false;
+            }
+            self.geometry.scale = scale;
+            self.geometry.width = scaled(NOTICE_W, scale);
+            self.geometry.height = scaled(NOTICE_H, scale);
+            return true;
+        }
+        let (w, h) = self.capture_size;
+        let g = Geometry::of(w, h, scale);
+        let margin = scaled(MARGIN, scale);
+        let extra = if self.recovery.is_some() {
+            RETRY_H
+        } else {
+            0.0
+        };
+        let scale = if g.width + margin <= work.width
+            && g.height + scaled(extra, scale) + margin <= work.height
+        {
+            scale
+        } else {
+            let max_h = BOX_W + STATUS_H + PAD + MARGIN + extra;
+            scale
+                .min((work.width - 1) as f32 / (CARD_W + MARGIN))
+                .min((work.height - 2) as f32 / max_h)
+        };
+        if scale <= 0.0 || self.geometry.scale == scale {
+            return false;
+        }
+        let geometry = Geometry::of(w, h, scale);
+        let width = geometry.image.width as u32;
+        let height = geometry.image.height as u32;
+        if self.thumb.width() != width || self.thumb.height() != height {
+            let first = self.first_thumb.as_deref().unwrap_or(&self.thumb);
+            if first.width() == width && first.height() == height {
+                self.thumb = *self.first_thumb.take().expect("retained thumbnail");
+            } else {
+                let view = BgrxView {
+                    width: first.width(),
+                    height: first.height(),
+                    stride: first.width() as usize * 4,
+                    data: first.data(),
+                };
+                let Some(thumb) = draw::thumbnail(&view, width, height) else {
+                    return false;
+                };
+                let previous = std::mem::replace(&mut self.thumb, thumb);
+                self.first_thumb.get_or_insert_with(|| Box::new(previous));
+            }
+        }
+        self.geometry = geometry;
+        self.set_recovery(self.recovery);
+        true
+    }
+
+    pub fn set_recovery(&mut self, recovery: Option<Recovery>) {
+        let g = &mut self.geometry;
+        if g.frame.is_empty() {
+            return;
+        }
+        self.recovery = recovery;
+        let extra = if recovery.is_some() {
+            scaled(RETRY_H, g.scale)
+        } else {
+            0
+        };
+        g.height = g.frame.bottom() + scaled(STATUS_H, g.scale) + extra;
+    }
+
+    fn buttons(&self) -> impl Iterator<Item = (Rect, &'static str, CardAction)> {
+        let g = self.geometry;
+        let pad = scaled(8.0, g.scale);
+        let width = g.width - 2 * pad;
+        let half = (width - pad) / 2;
+        let two = matches!(self.recovery, Some(Recovery::Save | Recovery::Both));
+        let button = |x, w| {
+            Rect::new(
+                x,
+                g.height - scaled(RETRY_H, g.scale),
+                w,
+                scaled(26.0, g.scale),
+            )
+        };
+        let label = match self.recovery {
+            Some(Recovery::Copy) => "Скопировать снова",
+            Some(Recovery::Save) => "Сохранить",
+            _ => "Повторить",
+        };
+        [
+            self.recovery.map(|_| {
+                (
+                    button(pad, if two { half } else { width }),
+                    label,
+                    CardAction::Retry,
+                )
+            }),
+            two.then(|| {
+                (
+                    button(g.width - pad - half, half),
+                    "Другая папка",
+                    CardAction::ChooseFolder,
+                )
+            }),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Place the button below the monitor badge, inside the thumbnail.
+    /// Even the shortest frame leaves the close button's hit area clear.
+    fn pin_button(&self, hover: bool) -> Option<(Rect, &'static str)> {
+        let pinned = self.pin?;
+        if !pinned && !hover || self.geometry.frame.is_empty() {
+            return None;
+        }
+        let label = if pinned {
+            "Открепить"
+        } else {
+            "Закрепить"
+        };
+        let g = self.geometry;
+        let s = g.scale;
+        let width = text::width(TYPE_CAPTION, s, label).ceil() as i32 + scaled(20.0, s);
+        let height = scaled(CLOSE, s);
+        let x = g.width - scaled(CLOSE_INSET, s) - width;
+        let y = g.frame.bottom() - scaled(PAD, s) - height;
+        Some((Rect::new(x, y, width, height), label))
+    }
+
+    pub fn hit(&self, at: Point, hover: bool) -> CardAction {
+        if !(0..self.geometry.width).contains(&at.x) || !(0..self.geometry.height).contains(&at.y) {
+            return CardAction::Ignore;
+        }
+        if self.geometry.on_close(at.x, at.y) {
+            return CardAction::Close;
+        }
+        if let Some((button, _)) = self.pin_button(hover)
+            && button.contains(at.x, at.y)
+        {
+            return CardAction::Pin;
+        }
+        if self.recovery.is_some() {
+            for (bounds, _, action) in self.buttons() {
+                if bounds.contains(at.x, at.y) {
+                    return action;
+                }
+            }
+            if at.y >= self.geometry.frame.bottom() + scaled(STATUS_H, self.geometry.scale) {
+                return CardAction::Ignore;
+            }
+        }
+        if self.action.is_some() {
+            CardAction::Open
+        } else {
+            CardAction::Close
+        }
     }
 
     /// The card as its window shows it: premultiplied BGRA with transparent rounded corners.
@@ -163,61 +427,115 @@ impl Card {
         let radius = RADIUS_LG * s;
         draw::fill_round_rect(&mut pixmap, card, radius, palette.surface_base);
 
-        let frame = area(g.frame);
-        let inner_radius = RADIUS_MD * s;
-        draw::fill_round_rect(&mut pixmap, frame, inner_radius, palette.surface_sunken);
-        draw::draw_clipped(
-            &mut pixmap,
-            &self.thumb,
-            g.image.x,
-            g.image.y,
-            frame,
-            inner_radius,
-        );
         let line = stroke(1.0, s) as f32;
-        draw::border_inside(
-            &mut pixmap,
-            frame,
-            inner_radius,
-            line,
-            palette.border_default,
-        );
-
-        let (icon, label, color, icon_color) =
-            match (&self.status, hover.then_some(self.action).flatten()) {
-                (Status::Failed { reason }, _) => (
-                    Icon::Alert,
-                    format!("Не сохранено: {reason}"),
-                    palette.danger,
-                    palette.danger,
-                ),
-                (_, Some(action)) => (
-                    Icon::Edit,
-                    action.to_string(),
-                    palette.accent_text,
-                    palette.accent_text,
-                ),
-                (Status::CopiedAndSaved, None) => (
-                    Icon::Check,
-                    "Скопировано и сохранено".to_string(),
-                    palette.text_secondary,
-                    palette.success,
-                ),
-                (Status::Copied, None) => (
-                    Icon::Copy,
-                    "Скопировано в буфер".to_string(),
-                    palette.text_secondary,
-                    palette.icon_secondary,
-                ),
-                (Status::Saved { folder }, None) => (
-                    Icon::Save,
-                    format!("Сохранено в {folder}"),
-                    palette.text_secondary,
-                    palette.icon_secondary,
-                ),
-            };
+        let compact = g.frame.width == 0;
+        if !compact {
+            let frame = area(g.frame);
+            let inner_radius = RADIUS_MD * s;
+            draw::fill_round_rect(&mut pixmap, frame, inner_radius, palette.surface_sunken);
+            draw::draw_clipped(
+                &mut pixmap,
+                &self.thumb,
+                g.image.x,
+                g.image.y,
+                frame,
+                inner_radius,
+            );
+            draw::border_inside(
+                &mut pixmap,
+                frame,
+                inner_radius,
+                line,
+                palette.border_default,
+            );
+        }
+        if let Some(label) = &self.monitor {
+            let inset = (8.0 * s).round();
+            let pad = (7.0 * s).round();
+            let h = (CLOSE * s).round();
+            let label = fit_right(label, g.width as f32 - 3.0 * inset - h - 2.0 * pad, s);
+            let w = (text::width(TYPE_CAPTION, s, &label) + 2.0 * pad).ceil();
+            draw::fill_round_rect(
+                &mut pixmap,
+                Area::new(inset, inset, w, h),
+                RADIUS_MD * s,
+                OVERLAY_LABEL_BG,
+            );
+            let mut paint = Paint::default();
+            paint.set_color(skia_color(WHITE));
+            paint.anti_alias = true;
+            let y = inset + (h - TYPE_CAPTION.line_height * s) / 2.0;
+            text::draw(
+                &mut pixmap,
+                TYPE_CAPTION,
+                s,
+                &label,
+                inset + pad,
+                y.round(),
+                &paint,
+            );
+        }
+        let (icon, label, color, icon_color) = match (
+            &self.status,
+            (hover && !self.status.stays())
+                .then_some(self.action)
+                .flatten(),
+        ) {
+            (Status::Warning(message), None) => (
+                Icon::Alert,
+                message.to_string(),
+                palette.danger,
+                palette.danger,
+            ),
+            (Status::Info(message), _) => (
+                Icon::Check,
+                message.to_string(),
+                palette.text_secondary,
+                palette.success,
+            ),
+            (Status::Pending(message), _) => (
+                Icon::Save,
+                message.to_string(),
+                palette.text_secondary,
+                palette.icon_secondary,
+            ),
+            (Status::Failed { reason }, None) => (
+                Icon::Alert,
+                format!("Не сохранено: {reason}"),
+                palette.danger,
+                palette.danger,
+            ),
+            (_, Some(action)) => (
+                Icon::Edit,
+                action.to_string(),
+                palette.accent_text,
+                palette.accent_text,
+            ),
+            (Status::CopiedAndSaved, None) => (
+                Icon::Check,
+                "Скопировано и сохранено".to_string(),
+                palette.text_secondary,
+                palette.success,
+            ),
+            (Status::Copied, None) => (
+                Icon::Copy,
+                "Скопировано в буфер".to_string(),
+                palette.text_secondary,
+                palette.icon_secondary,
+            ),
+            (Status::Saved { folder }, None) => (
+                Icon::Save,
+                format!("Сохранено в {folder}"),
+                palette.text_secondary,
+                palette.icon_secondary,
+            ),
+        };
         let row_top = (g.frame.bottom()) as f32;
-        let row_h = g.height as f32 - row_top;
+        let row_h = if compact {
+            g.height
+        } else {
+            scaled(STATUS_H, s)
+        } as f32;
         let icon_size = (ICON * s).round();
         let left = (STATUS_LEFT * s).round();
         icons::draw(
@@ -230,7 +548,7 @@ impl Card {
             icon_color,
         );
         let text_x = left + icon_size + (ICON_GAP * s).round();
-        let room = g.width as f32 - text_x - left;
+        let room = g.width as f32 - text_x - left - if compact { CLOSE_HIT * s } else { 0.0 };
         let label = match &self.status {
             Status::Saved { folder } if !hover || self.action.is_none() => {
                 fit_left("Сохранено в ", folder, room, s)
@@ -251,6 +569,35 @@ impl Card {
             &paint,
         );
 
+        let pin = self
+            .pin_button(hover)
+            .map(|(r, label)| (r, label, CardAction::Pin));
+        for (bounds, label, action) in self.buttons().chain(pin) {
+            let (bg, fg) = match action {
+                CardAction::Pin if self.pin == Some(false) => (OVERLAY_LABEL_BG, WHITE),
+                CardAction::Retry | CardAction::Pin => {
+                    (palette.accent_solid, palette.text_on_accent)
+                }
+                _ => (palette.accent_subtle, palette.accent_text),
+            };
+            draw::fill_round_rect(&mut pixmap, area(bounds), RADIUS_MD * s, bg);
+            if action == CardAction::Pin {
+                draw::border_inside(&mut pixmap, area(bounds), RADIUS_MD * s, line, WHITE);
+            }
+            let x =
+                bounds.x as f32 + (bounds.width as f32 - text::width(TYPE_CAPTION, s, label)) / 2.0;
+            let y = bounds.y as f32 + (bounds.height as f32 - TYPE_CAPTION.line_height * s) / 2.0;
+            paint.set_color(skia_color(fg));
+            text::draw(
+                &mut pixmap,
+                TYPE_CAPTION,
+                s,
+                label,
+                x.round(),
+                y.round(),
+                &paint,
+            );
+        }
         let border = if hover {
             palette.border_strong
         } else {
@@ -258,7 +605,7 @@ impl Card {
         };
         draw::border_inside(&mut pixmap, card, radius, line, border);
 
-        if hover || self.status.stays() {
+        if hover || self.status.stays() || self.pin == Some(true) {
             let (cx, cy) = g.close_center();
             draw::fill_circle(&mut pixmap, cx, cy, CLOSE / 2.0 * s, OVERLAY_LABEL_BG);
             let size = (ICON * s).round();
@@ -330,6 +677,7 @@ pub struct Stack {
     cards: Vec<Entry>,
     /// The cursor is over one of the cards: timers and the layout wait.
     hover: bool,
+    pinned: Option<u64>,
     next_id: u64,
 }
 
@@ -344,6 +692,8 @@ struct Entry {
     at: Point,
     shown: Instant,
     timer: Timer,
+    /// Reset to this interval on unpin. Failed cards still have no timeout.
+    timeout: Option<Duration>,
     /// When the card began to fade out.
     leaving: Option<Instant>,
 }
@@ -353,6 +703,16 @@ enum Timer {
     Runs { until: Instant },
     Paused { left: Duration },
     Never,
+}
+
+impl Timer {
+    fn start(now: Instant, timeout: Option<Duration>, hover: bool) -> Self {
+        match timeout {
+            None => Self::Never,
+            Some(left) if hover => Self::Paused { left },
+            Some(left) => Self::Runs { until: now + left },
+        }
+    }
 }
 
 /// A card as it is now on screen.
@@ -373,6 +733,73 @@ impl Stack {
         self.cards.is_empty()
     }
 
+    pub fn pinned(&self) -> Option<u64> {
+        self.pinned
+    }
+
+    /// Reflow once, after all cards have their new dimensions. Laying out
+    /// mid-move could evict a recovery card that would have fitted at its new DPI.
+    /// Return the ids whose windows need fresh pixels and shadows.
+    pub fn relocate_cards<'a>(
+        &mut self,
+        cards: impl IntoIterator<Item = (u64, &'a mut Card)>,
+        displays: impl IntoIterator<Item = (Rect, f32)> + Clone,
+    ) -> Vec<u64> {
+        let mut changed = Vec::new();
+        for (id, card) in cards {
+            let Some(entry) = self.cards.iter_mut().find(|e| e.id == id) else {
+                continue;
+            };
+            let target = if self.pinned == Some(id) {
+                nearest_display(entry.work, entry.at, displays.clone())
+            } else {
+                display_for(entry.work, entry.side, displays.clone())
+            };
+            let Some((work, scale)) = target else {
+                continue;
+            };
+            if !card.fit(work, scale) && entry.work == work {
+                continue;
+            }
+            entry.work = work;
+            entry.scale = card.geometry.scale;
+            entry.width = card.geometry.width;
+            entry.height = card.geometry.height;
+            changed.push(id);
+        }
+        if !changed.is_empty() {
+            self.layout();
+        }
+        changed
+    }
+
+    pub fn relocate_pin(
+        &mut self,
+        card: &mut Card,
+        displays: impl IntoIterator<Item = (Rect, f32)> + Clone,
+    ) -> bool {
+        self.pinned
+            .is_some_and(|id| !self.relocate_cards([(id, card)], displays).is_empty())
+    }
+
+    /// Move at most one card to the upper corner. Unpinning restarts the
+    /// ordinary timeout, regardless of how long the card stayed pinned.
+    pub fn pin(&mut self, id: Option<u64>, now: Instant) {
+        if id == self.pinned || id.is_some_and(|id| !self.cards.iter().any(|e| e.id == id)) {
+            return;
+        }
+        for entry in &mut self.cards {
+            if Some(entry.id) == id {
+                entry.timer = Timer::Never;
+                entry.leaving = None;
+            } else if Some(entry.id) == self.pinned {
+                entry.timer = Timer::start(now, entry.timeout, self.hover);
+            }
+        }
+        self.pinned = id;
+        self.layout();
+    }
+
     /// Adds a `width` × `height` card in the bottom corner of `work` on `side` and moves the
     /// others there up. It hides after `timeout`, or stays when `None`. When the column reaches
     /// the top of the work area, the oldest cards there are dropped.
@@ -386,11 +813,7 @@ impl Stack {
         timeout: Option<Duration>,
     ) -> u64 {
         self.next_id += 1;
-        let timer = match timeout {
-            None => Timer::Never,
-            Some(t) if self.hover => Timer::Paused { left: t },
-            Some(t) => Timer::Runs { until: now + t },
-        };
+        let timer = Timer::start(now, timeout, self.hover);
         self.cards.push(Entry {
             id: self.next_id,
             width,
@@ -401,16 +824,93 @@ impl Stack {
             at: Point::new(0, 0),
             shown: now,
             timer,
+            timeout,
             leaving: None,
         });
         self.layout();
         self.next_id
     }
 
+    /// A displaced recovery card can come back without pushing a newer card off-screen.
+    pub fn has_room(&self, height: i32, work: Rect, side: Side, scale: f32) -> bool {
+        let margin = scaled(MARGIN, scale);
+        // The first non-pinned card only needs its bottom margin, as in layout().
+        let mut top = work.y;
+        let mut bottom = work.bottom() - margin;
+        let mut beside = false;
+        for e in self
+            .cards
+            .iter()
+            .filter(|e| e.work == work && e.side == side)
+        {
+            let gap = scaled(GAP, e.scale);
+            if Some(e.id) == self.pinned {
+                top = e.at.y + e.height + gap;
+                beside = work.width >= 2 * margin + e.width + gap + scaled(CARD_W, scale);
+            } else {
+                top = top.max(work.y + margin);
+                bottom = bottom.min(e.at.y - gap);
+            }
+        }
+        bottom - height >= top || (beside && bottom == work.bottom() - margin)
+    }
+
+    /// Adding actions to a visible card can exceed the remaining screen
+    /// height even when the pending thumbnail fitted at the current DPI.
+    pub fn resize_recovery(&mut self, id: u64, card: &mut Card, scale: f32, now: Instant) {
+        if let Some(e) = self.cards.iter_mut().find(|e| e.id == id) {
+            card.fit(e.work, scale);
+            e.width = card.geometry.width;
+            e.scale = card.geometry.scale;
+            self.resize(id, card.geometry.height, now, None);
+        }
+    }
+
+    /// Reflow the column after a failure adds actions or a successful retry removes them.
+    pub fn resize(&mut self, id: u64, height: i32, now: Instant, timeout: Option<Duration>) {
+        if let Some(index) = self.cards.iter().position(|e| e.id == id) {
+            let e = &self.cards[index];
+            let ceiling = self
+                .cards
+                .iter()
+                .find(|other| {
+                    Some(other.id) == self.pinned && other.work == e.work && other.side == e.side
+                })
+                .map_or(e.work.y + scaled(MARGIN, e.scale), |p| {
+                    p.at.y + p.height + scaled(GAP, p.scale)
+                });
+            // Expanding a failed card at the top must not evict the only recovery controls.
+            let would_drop = Some(id) != self.pinned
+                && height > e.height
+                && e.at.y + e.height - height < ceiling;
+            let e = &mut self.cards[index];
+            e.height = height;
+            e.timeout = timeout;
+            e.timer = Timer::start(now, timeout.filter(|_| Some(id) != self.pinned), self.hover);
+            e.leaving = None;
+            if would_drop {
+                let failed = self.cards.remove(index);
+                self.cards.push(failed);
+            }
+            self.layout();
+        }
+    }
+
+    /// Pause an unfinished transfer without losing the normal timeout.
+    /// Pinning and then unpinning the card must still restart that timeout.
+    pub fn hold(&mut self, id: u64) {
+        if let Some(e) = self.cards.iter_mut().find(|e| e.id == id) {
+            e.timer = Timer::Never;
+            e.leaving = None;
+        }
+    }
+
     /// The card stays until it is closed: its save failed.
     pub fn keep(&mut self, id: u64) {
         if let Some(e) = self.cards.iter_mut().find(|e| e.id == id) {
             e.timer = Timer::Never;
+            e.timeout = None;
+            e.leaving = None;
         }
     }
 
@@ -456,6 +956,12 @@ impl Stack {
             e.leaving
                 .is_none_or(|t| now.saturating_duration_since(t) < FADE)
         });
+        if self
+            .pinned
+            .is_some_and(|id| !self.cards.iter().any(|e| e.id == id))
+        {
+            self.pinned = None;
+        }
         if self.cards.len() != before && !self.hover {
             self.layout();
         }
@@ -500,8 +1006,29 @@ impl Stack {
     fn layout(&mut self) {
         let mut keep = vec![true; self.cards.len()];
         let mut bottoms: Vec<(Rect, Side, i32)> = Vec::new();
+        let pinned = self
+            .cards
+            .iter_mut()
+            .find(|e| Some(e.id) == self.pinned)
+            .map(|e| {
+                let margin = scaled(MARGIN, e.scale);
+                let x = match e.side {
+                    Side::Left => e.work.x + margin,
+                    Side::Right => e.work.right() - margin - e.width,
+                };
+                e.at = Point::new(x, e.work.y + margin);
+                (
+                    e.work,
+                    e.side,
+                    e.at.y + e.height + scaled(GAP, e.scale),
+                    e.width,
+                )
+            });
         for i in (0..self.cards.len()).rev() {
             let e = &mut self.cards[i];
+            if Some(e.id) == self.pinned {
+                continue;
+            }
             let s = e.scale;
             let margin = scaled(MARGIN, s);
             let slot = match bottoms
@@ -516,13 +1043,25 @@ impl Stack {
             };
             let first = slot.2 == e.work.bottom() - margin;
             let top = slot.2 - e.height;
-            if !first && top < e.work.y + margin {
+            let pin = pinned.filter(|(work, side, ..)| *work == e.work && *side == e.side);
+            let ceiling = pin.map_or(e.work.y + margin, |(_, _, limit, _)| limit);
+            if !first && top < ceiling {
                 keep[i] = false;
                 continue;
             }
+            // On a very short display the newest card may be taller than
+            // the remaining column. Keep it accessible beside the pin.
+            let inset = if first
+                && top < ceiling
+                && let Some((_, _, _, width)) = pin
+            {
+                (width + scaled(GAP, s)).min((e.work.width - 2 * margin - e.width).max(0))
+            } else {
+                0
+            };
             let x = match e.side {
-                Side::Left => e.work.x + margin,
-                Side::Right => e.work.right() - margin - e.width,
+                Side::Left => e.work.x + margin + inset,
+                Side::Right => e.work.right() - margin - e.width - inset,
             };
             e.at = Point::new(x, top);
             slot.2 = top - scaled(GAP, s);
@@ -542,6 +1081,30 @@ mod tests {
             (g.frame.width, g.frame.height),
             (g.image.width, g.image.height),
         )
+    }
+
+    #[test]
+    fn a_late_failure_stops_a_fade() {
+        let now = Instant::now();
+        let mut stack = Stack::default();
+        let id = stack.add(
+            now,
+            (248, 160),
+            Rect::new(0, 0, 800, 600),
+            Side::Right,
+            1.0,
+            Some(Duration::from_secs(1)),
+        );
+        stack.close(now, id);
+        stack.keep(id);
+        stack.update(now + Duration::from_secs(30));
+        assert_eq!(stack.placed(now + Duration::from_secs(30)).count(), 1);
+        for dark in [true, false] {
+            for scale in [1.0, 2.0] {
+                let card = Card::notice(scale, "Снимки сохраняются").unwrap();
+                assert!(card.render(Palette::of(dark), true).is_some());
+            }
+        }
     }
 
     #[test]
@@ -565,6 +1128,409 @@ mod tests {
     }
 
     #[test]
+    fn display_labels_keep_the_original_resolution_through_recovery_and_rescaling() {
+        let data = vec![40; 640 * 960 * 4];
+        let image = BgrxView {
+            data: &data,
+            width: 640,
+            height: 960,
+            stride: 640 * 4,
+        };
+        for scale in [1.0, 1.5, 2.0] {
+            let mut card = Card::new(&image, scale, Status::Copied, Some("Открыть")).unwrap();
+            let thumb = card.thumb.clone();
+            assert!(card.monitor.is_none());
+            card.identify_monitor(2, &image);
+            card.set_recovery(Some(Recovery::Save));
+            card.status = Status::Failed {
+                reason: "диск заполнен",
+            };
+            for dark in [true, false] {
+                assert!(card.render(Palette::of(dark), true).is_some());
+            }
+            assert_eq!(card.monitor.as_deref(), Some("Экран 2 · 640 × 960"));
+            assert!(thumb.data() == card.thumb.data());
+            assert!(fits("Экран 12 · 11520 × 6480", 186.0 * scale, scale));
+            assert_eq!(card.hit(Point::new(26, 22), true), CardAction::Open);
+        }
+    }
+
+    #[test]
+    fn recovery_buttons_match_their_hit_areas_and_keep_the_warning_on_hover() {
+        let data = [80; 4];
+        let image = BgrxView {
+            data: &data,
+            width: 1,
+            height: 1,
+            stride: 4,
+        };
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut card = Card::new(
+                &image,
+                scale,
+                Status::Warning("Буфер недоступен"),
+                Some("Открыть · потяните в чат"),
+            )
+            .unwrap();
+            let original = card.geometry;
+            assert!(fits(card.action.unwrap(), 209.0 * scale, scale));
+            for mode in [Recovery::Copy, Recovery::Save, Recovery::Both] {
+                card.set_recovery(Some(mode));
+                assert_eq!(card.geometry.image, original.image);
+                assert_eq!(card.hit(Point::new(5, 5), true), CardAction::Open);
+                assert_eq!(
+                    card.hit(Point::new(original.width - 12, 12), true),
+                    CardAction::Close
+                );
+                assert_eq!(
+                    card.hit(Point::new(0, original.height), true),
+                    CardAction::Ignore
+                );
+                assert_eq!(
+                    card.buttons().count(),
+                    if mode == Recovery::Copy { 1 } else { 2 }
+                );
+                for (bounds, label, action) in card.buttons() {
+                    assert!(fits(label, bounds.width as f32 - 6.0 * scale, scale));
+                    assert_eq!(
+                        card.hit(Point::new(bounds.x + bounds.width / 2, bounds.y + 1), true),
+                        action
+                    );
+                }
+                for dark in [true, false] {
+                    let p = Palette::of(dark);
+                    let normal = card.render(p, false).unwrap();
+                    let hover = card.render(p, true).unwrap();
+                    // The hover border changes color. Compare the body of the status row.
+                    for y in original.frame.bottom()..original.height {
+                        let start = ((y * original.width + 4) * 4) as usize;
+                        let end = (((y + 1) * original.width - 4) * 4) as usize;
+                        assert!(normal.data()[start..end] == hover.data()[start..end]);
+                    }
+                }
+            }
+            card.set_recovery(None);
+            assert_eq!(card.geometry, original);
+        }
+    }
+
+    #[test]
+    fn pin_hit_area_follows_visibility_without_covering_monitor_or_close() {
+        let image = BgrxView {
+            data: &[8; 4],
+            width: 1,
+            height: 1,
+            stride: 4,
+        };
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut card = Card::new(&image, scale, Status::Copied, Some("Открыть")).unwrap();
+            card.identify_monitor(2, &image);
+            assert!(card.pin_button(true).is_none());
+            card.pin = Some(false);
+            let (button, label) = card.pin_button(true).unwrap();
+            assert_eq!(label, "Закрепить");
+            let at = Point::new(button.x + button.width / 2, button.y + button.height / 2);
+            assert_eq!(card.hit(at, false), CardAction::Open);
+            assert_eq!(card.hit(at, true), CardAction::Pin);
+            assert!(button.y >= scaled(CLOSE_INSET + CLOSE, scale));
+            assert!(!card.geometry.on_close(button.right() - 1, button.y));
+            assert!(button.bottom() < card.geometry.frame.bottom());
+            assert_eq!(
+                card.hit(Point::new(button.x - 1, at.y), true),
+                CardAction::Open
+            );
+            card.pin = Some(true);
+            let (active, label) = card.pin_button(false).unwrap();
+            assert_eq!(label, "Открепить");
+            assert_eq!(card.hit(at, false), CardAction::Pin);
+            let (x, y) = card.geometry.close_center();
+            assert_eq!(
+                card.hit(Point::new(x as i32, y as i32), false),
+                CardAction::Close
+            );
+            for dark in [true, false] {
+                let palette = Palette::of(dark);
+                let pinned = card.render(palette, false).unwrap();
+                card.pin = Some(false);
+                let plain = card.render(palette, false).unwrap();
+                let hovered = card.render(palette, true).unwrap();
+                let start =
+                    ((active.y + active.height / 2) * card.geometry.width + active.x) as usize * 4;
+                let line = start..start + active.width as usize * 4;
+                assert!(plain.data()[line.clone()] != hovered.data()[line.clone()]);
+                assert!(plain.data()[line.clone()] != pinned.data()[line]);
+                card.pin = Some(true);
+            }
+        }
+    }
+
+    #[test]
+    fn a_pin_follows_work_area_and_dpi_without_losing_its_thumbnail_or_timer() {
+        let mut data = vec![255; 480 * 288 * 4];
+        for (i, p) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            p[0] = i as u8;
+        }
+        let image = BgrxView {
+            data: &data,
+            width: 480,
+            height: 288,
+            stride: 480 * 4,
+        };
+        let mut card = Card::new(&image, 2.0, Status::Copied, Some("Открыть")).unwrap();
+        card.pin = Some(true);
+        card.identify_monitor(2, &image);
+        let original = card.thumb.clone();
+        let mut stack = Stack::default();
+        let now = Instant::now();
+        let left = Rect::new(-2048, -200, 2048, 1280);
+        let right = Rect::new(0, 0, 1280, 680);
+        let id = stack.add(
+            now,
+            (card.geometry.width, card.geometry.height),
+            left,
+            Side::Right,
+            2.0,
+            Some(Duration::from_secs(3)),
+        );
+        stack.pin(Some(id), now);
+        assert!(!stack.relocate_pin(&mut card, []));
+        assert!(!stack.relocate_pin(&mut card, [(right, 1.0), (left, 2.0)]));
+        let raised = Rect::new(-2048, -160, 2048, 1240);
+        assert!(stack.relocate_pin(&mut card, [(right, 1.0), (raised, 2.0)]));
+        assert_eq!(stack.placed(now).next().unwrap().at, Point::new(-528, -128));
+        let distant = right.offset(1500, 0);
+        assert!(stack.relocate_pin(&mut card, [(distant, 1.5), (right, 1.0)]));
+        assert_eq!(card.geometry, Geometry::of(480, 288, 1.0));
+        assert_eq!((card.thumb.width(), card.thumb.height()), (240, 144));
+        let later = now + Duration::from_secs(60);
+        stack.update(later);
+        assert_eq!(stack.pinned(), Some(id));
+        assert_eq!(stack.placed(later).next().unwrap().at, Point::new(1016, 16));
+        assert!(stack.relocate_pin(&mut card, [(right, 1.25)]));
+        assert_eq!(card.thumb.width(), 300);
+        assert!(stack.relocate_pin(&mut card, [(left, 2.0)]));
+        assert!(card.thumb.data() == original.data());
+        assert_eq!(card.monitor.as_deref(), Some("Экран 2 · 480 × 288"));
+        let tiny = Rect::new(0, 0, 320, 240);
+        assert!(stack.relocate_pin(&mut card, [(tiny, 2.0)]));
+        let at = stack.placed(later).next().unwrap().at;
+        assert!(tiny.contains(at.x, at.y));
+        assert!(tiny.contains(
+            at.x + card.geometry.width - 1,
+            at.y + card.geometry.height - 1
+        ));
+        stack.pin(None, later);
+        assert!(!stack.relocate_pin(&mut card, [(left, 2.0)]));
+        assert_eq!(
+            stack.next_deadline(later),
+            Some(later + Duration::from_secs(3))
+        );
+    }
+
+    #[test]
+    fn display_change_moves_pending_and_failed_cards_together_and_preserves_actions() {
+        let data = [70, 90, 110, 255].repeat(480 * 480);
+        let image = BgrxView {
+            data: &data,
+            width: 480,
+            height: 480,
+            stride: 480 * 4,
+        };
+        let mut waiting = Card::new(&image, 2., Status::Pending("…"), Some("Открыть")).unwrap();
+        let mut failed = Card::new(&image, 2., Status::Warning("Ошибка"), Some("Открыть")).unwrap();
+        failed.set_recovery(Some(Recovery::Both));
+        let mut stack = Stack::default();
+        let now = Instant::now();
+        let before = Rect::new(-1920, -50, 1920, 1400);
+        let after = Rect::new(0, 0, 1024, 670);
+        let mut add =
+            |g: Geometry| stack.add(now, (g.width, g.height), before, Side::Left, g.scale, None);
+        let first = add(failed.geometry);
+        let second = add(waiting.geometry);
+        let moved = stack.relocate_cards(
+            [(first, &mut failed), (second, &mut waiting)],
+            [(Rect::default(), 0.), (after, 1.)],
+        );
+        assert_eq!(moved, [first, second]);
+        assert_eq!(stack.placed(now).count(), 2);
+        assert_eq!(failed.hit(Point::new(20, 285), true), CardAction::Retry);
+        assert_eq!(
+            failed.hit(Point::new(180, 285), true),
+            CardAction::ChooseFolder
+        );
+        for placed in stack.placed(now) {
+            let g = if placed.id == first {
+                failed.geometry
+            } else {
+                waiting.geometry
+            };
+            assert_eq!(g.scale, 1.);
+            assert!(after.contains(placed.at.x, placed.at.y));
+            assert!(after.contains(placed.at.x + g.width - 1, placed.at.y + g.height - 1));
+        }
+        // A short work area fits the thumbnail, then the job fails.
+        let smaller = Rect::new(0, 0, 640, 290);
+        stack.relocate_cards(
+            [(first, &mut failed), (second, &mut waiting)],
+            [(smaller, 1.)],
+        );
+        waiting.set_recovery(Some(Recovery::Save));
+        stack.resize_recovery(second, &mut waiting, 1., now);
+        stack.update(now + Duration::from_secs(60));
+        let at = stack.placed(now).find(|p| p.id == second).unwrap().at;
+        let g = waiting.geometry;
+        assert!(g.scale < 1.);
+        assert!(smaller.contains(at.x, at.y));
+        assert!(smaller.contains(at.x + g.width - 1, at.y + g.height - 1));
+        assert_eq!(
+            waiting.hit(Point::new(20, g.height - 16), false),
+            CardAction::Retry
+        );
+    }
+
+    #[test]
+    fn unpin_restarts_a_late_drag_but_does_not_expire_a_failure() {
+        let now = Instant::now();
+        let mut stack = Stack::default();
+        let work = Rect::new(0, 0, 1200, 900);
+        let timeout = Duration::from_secs(3);
+        let held = stack.add(now, (248, 140), work, Side::Left, 1., Some(timeout));
+        let failed = stack.add(now, (248, 140), work, Side::Left, 1., Some(timeout));
+        stack.hold(held);
+        stack.keep(failed);
+        let later = now + timeout * 3;
+        stack.update(later);
+        assert_eq!(stack.placed(later).count(), 2);
+        stack.pin(Some(held), later);
+        stack.pin(None, later);
+        stack.update(later + timeout + FADE);
+        assert_eq!(
+            stack
+                .placed(later + timeout + FADE)
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            [failed]
+        );
+    }
+
+    #[test]
+    fn replacing_one_pin_restarts_its_original_timer_after_hover() {
+        let mut stack = Stack::default();
+        let now = Instant::now();
+        let work = Rect::new(-1200, -900, 1200, 900);
+        let timeout = Duration::from_secs(5);
+        let first = stack.add(now, (248, 140), work, Side::Left, 1.0, Some(timeout));
+        stack.pin(Some(first), now);
+        let later = now + 20 * timeout;
+        stack.update(later);
+        assert_eq!(stack.pinned(), Some(first));
+        assert_eq!(stack.next_deadline(later), None);
+        assert_eq!(
+            stack.placed(later).next().unwrap().at,
+            Point::new(-1184, -884)
+        );
+        let second = stack.add(later, (248, 140), work, Side::Right, 1.0, Some(timeout));
+        stack.hover(later, true);
+        stack.pin(Some(second), later);
+        stack.pin(Some(9999), later);
+        assert_eq!(stack.pinned(), Some(second));
+        let leave = later + 2 * timeout;
+        stack.update(leave);
+        assert_eq!(stack.placed(leave).count(), 2);
+        stack.hover(leave, false);
+        assert_eq!(stack.next_deadline(leave), Some(leave + timeout));
+        stack.update(leave + timeout + FADE);
+        assert_eq!(stack.placed(leave + timeout + FADE).count(), 1);
+        let end = leave + 2 * timeout;
+        stack.close(end, second);
+        stack.update(end + FADE);
+        assert!(stack.is_empty());
+        assert_eq!(stack.pinned(), None);
+    }
+
+    #[test]
+    fn pin_reserves_its_column_and_survives_overflow_and_retry() {
+        let mut stack = Stack::default();
+        let now = Instant::now();
+        let work = Rect::new(0, 0, 1024, 600);
+        let first = stack.add(now, (248, 272), work, Side::Right, 1.0, None);
+        stack.pin(Some(first), now);
+        let second = stack.add(now, (248, 272), work, Side::Right, 1.0, None);
+        assert!(!stack.has_room(42, work, Side::Right, 1.0));
+        assert!(stack.has_room(272, work, Side::Left, 1.0));
+        let latest = stack.add(now, (248, 272), work, Side::Right, 1.0, None);
+        assert!(!stack.placed(now).any(|p| p.id == second));
+        stack.resize(latest, 306, now, None);
+        let pinned = stack.placed(now).find(|p| p.id == first).unwrap();
+        let latest = stack.placed(now).find(|p| p.id == latest).unwrap();
+        assert!(latest.at.x + 248 < pinned.at.x);
+        let timeout = Duration::from_secs(3);
+        stack.resize(first, 200, now, Some(timeout));
+        stack.update(now + 2 * timeout);
+        assert_eq!(stack.pinned(), Some(first));
+        assert_eq!(stack.next_deadline(now + 2 * timeout), None);
+        stack.pin(None, now + 2 * timeout);
+        assert_eq!(
+            stack.next_deadline(now + 2 * timeout),
+            Some(now + 3 * timeout)
+        );
+        stack.update(now + 3 * timeout + FADE);
+        assert!(
+            stack
+                .placed(now + 3 * timeout + FADE)
+                .all(|p| p.id != first)
+        );
+    }
+
+    #[test]
+    fn displaced_recovery_waits_for_space_in_its_own_column() {
+        let mut stack = Stack::default();
+        let now = Instant::now();
+        let work = Rect::new(-800, -600, 800, 600);
+        let id = stack.add(now, (248, 272), work, Side::Left, 1.0, None);
+        assert!(stack.has_room(272, work, Side::Left, 1.0));
+        assert!(!stack.has_room(306, work, Side::Left, 1.0));
+        assert!(stack.has_room(306, work, Side::Right, 1.0));
+        stack.close(now, id);
+        stack.update(now + Duration::from_secs(1));
+        assert!(stack.has_room(306, work, Side::Left, 1.0));
+    }
+
+    #[test]
+    fn adding_actions_to_the_oldest_card_cannot_evict_it() {
+        let mut stack = Stack::default();
+        let now = Instant::now();
+        let work = Rect::new(0, 0, 800, 330);
+        let first = stack.add(now, (248, 140), work, Side::Left, 1.0, None);
+        stack.add(now, (248, 140), work, Side::Left, 1.0, None);
+        stack.resize(first, 174, now, None);
+        assert!(stack.placed(now).any(|p| p.id == first));
+    }
+
+    #[test]
+    fn resizing_a_retry_reflows_the_stack_and_restarts_the_timer_only_on_success() {
+        let mut stack = Stack::default();
+        let now = Instant::now();
+        let work = Rect::new(-1200, 0, 1200, 960);
+        let id = stack.add(now, (248, 140), work, Side::Left, 1.0, None);
+        let second = stack.add(now, (248, 140), work, Side::Left, 1.0, None);
+        stack.resize(second, 174, now, None);
+        let first = stack.placed(now).find(|p| p.id == id).unwrap();
+        let last = stack.placed(now).find(|p| p.id == second).unwrap();
+        assert_eq!(last.at.y - first.at.y, 148);
+        assert_eq!(last.at.y + 174, 944);
+        stack.hover(now, true);
+        stack.resize(second, 140, now, Some(Duration::from_secs(3)));
+        let later = now + Duration::from_secs(30);
+        stack.update(later);
+        assert_eq!(stack.placed(later).count(), 2);
+        stack.hover(later, false);
+        stack.update(later + Duration::from_secs(4));
+        stack.update(later + Duration::from_secs(5));
+        assert_eq!(stack.placed(later + Duration::from_secs(5)).count(), 1);
+    }
+
+    #[test]
     fn renders_every_state() {
         let data = vec![128u8; 64 * 32 * 4];
         let view = BgrxView {
@@ -574,6 +1540,8 @@ mod tests {
             data: &data,
         };
         for status in [
+            Status::Warning("Буфер недоступен"),
+            Status::Pending("Сохранение…"),
             Status::CopiedAndSaved,
             Status::Copied,
             Status::Saved {

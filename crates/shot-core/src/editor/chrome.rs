@@ -4,8 +4,8 @@
 
 use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
-use super::Tool;
 use super::objects::{Counting, SWATCHES, Width};
+use super::{TextStyle, Tool};
 use crate::canvas::skia_color;
 use crate::draw::{self, Area};
 use crate::geom::{Point, Rect};
@@ -17,16 +17,21 @@ use crate::theme::{
     TYPE_LABEL, scaled, stroke,
 };
 
-const TOOLBAR_W: f32 = 888.0;
+const TOOLBAR_W: f32 = 1156.0;
 const TOOLBAR_H: f32 = 44.0;
+const WRAPPED_W: f32 = 633.0;
+const SECOND_ROW: f32 = 38.0;
+const SECOND_ROW_OFFSET: f32 = 578.0;
 const TOOLBAR_TOP: f32 = 12.0;
 const BUTTON: f32 = 32.0;
+const COPY_BUTTON: f32 = 132.0;
+const COPY_LABEL: &str = "Сохранить копию";
 const CELL: f32 = 28.0;
 const PAD: f32 = 6.0;
 const ICON: f32 = 20.0;
 const DIVIDER_H: f32 = 20.0;
 /// Where each divider stands, logical px from the toolbar's left edge.
-const DIVIDERS: [f32; 4] = [266.0, 543.0, 672.0, 765.0];
+const DIVIDERS: [f32; 4] = [368.0, 633.0, 822.0, 903.0];
 const SWATCH_R: f32 = 10.0;
 const RING_GAP: f32 = 2.0;
 const RING: f32 = 2.0;
@@ -50,15 +55,21 @@ pub enum Button {
     Tool(Tool),
     Color(usize),
     Width(Width),
+    Smaller,
+    Size,
+    Larger,
+    Outline,
+    Shadow,
     Undo,
     Redo,
     Copy,
     Save,
+    SaveCopy,
     Close,
 }
 
 /// Every control and its left edge, logical px from the toolbar's left edge.
-const BUTTONS: [(Button, f32); 23] = [
+const BUTTONS: [(Button, f32); 32] = [
     (Button::Tool(Tool::Select), 6.0),
     (Button::Tool(Tool::Arrow), 42.0),
     (Button::Tool(Tool::Line), 78.0),
@@ -66,28 +77,39 @@ const BUTTONS: [(Button, f32); 23] = [
     (Button::Tool(Tool::Ellipse), 150.0),
     (Button::Tool(Tool::Counter(Counting::Numbers)), 186.0),
     (Button::Tool(Tool::Counter(Counting::Letters)), 222.0),
-    (Button::Color(0), 279.0),
-    (Button::Color(1), 311.0),
-    (Button::Color(2), 343.0),
-    (Button::Color(3), 375.0),
-    (Button::Color(4), 407.0),
-    (Button::Color(5), 439.0),
-    (Button::Color(6), 471.0),
-    (Button::Color(7), 503.0),
-    (Button::Width(Width::S), 556.0),
-    (Button::Width(Width::M), 592.0),
-    (Button::Width(Width::L), 628.0),
-    (Button::Undo, 685.0),
-    (Button::Redo, 721.0),
-    (Button::Copy, 778.0),
-    (Button::Save, 814.0),
-    (Button::Close, 850.0),
+    (Button::Tool(Tool::Text), 258.0),
+    (Button::Tool(Tool::Redact), 294.0),
+    (Button::Tool(Tool::Crop), 330.0),
+    (Button::Color(0), 375.0),
+    (Button::Color(1), 407.0),
+    (Button::Color(2), 439.0),
+    (Button::Color(3), 471.0),
+    (Button::Color(4), 503.0),
+    (Button::Color(5), 535.0),
+    (Button::Color(6), 567.0),
+    (Button::Color(7), 599.0),
+    (Button::Width(Width::S), 646.0),
+    (Button::Width(Width::M), 702.0),
+    (Button::Width(Width::L), 758.0),
+    (Button::Smaller, 640.0),
+    (Button::Size, 676.0),
+    (Button::Larger, 712.0),
+    (Button::Outline, 748.0),
+    (Button::Shadow, 784.0),
+    (Button::Undo, 829.0),
+    (Button::Redo, 865.0),
+    (Button::Copy, 910.0),
+    (Button::Save, 946.0),
+    (Button::SaveCopy, 982.0),
+    (Button::Close, 1118.0),
 ];
 
 impl Button {
     fn width(self) -> f32 {
         match self {
             Button::Color(_) => CELL,
+            Button::Width(_) => 52.0,
+            Button::SaveCopy => COPY_BUTTON,
             _ => BUTTON,
         }
     }
@@ -106,7 +128,7 @@ impl Button {
             Button::Copy => Icon::Copy,
             Button::Save => Icon::Save,
             Button::Close => Icon::Close,
-            Button::Color(_) | Button::Width(_) => return None,
+            _ => return None,
         })
     }
 
@@ -121,6 +143,14 @@ impl Button {
             Button::Tool(Tool::Ellipse) => ("Эллипс", "O"),
             Button::Tool(Tool::Counter(Counting::Numbers)) => ("Счётчик 1, 2, 3", "N"),
             Button::Tool(Tool::Counter(Counting::Letters)) => ("Счётчик A, B, C", "N"),
+            Button::Tool(Tool::Text) => ("Текст", "T"),
+            Button::Tool(Tool::Redact) => ("Скрыть", "H"),
+            Button::Tool(Tool::Crop) => ("Обрезать", "C"),
+            Button::Smaller => ("Уменьшить текст", ""),
+            Button::Size => ("Сбросить размер", "24"),
+            Button::Larger => ("Увеличить текст", ""),
+            Button::Outline => ("Обводка", ""),
+            Button::Shadow => ("Тень", ""),
             // macOS writes shortcuts with the modifier signs in its own order, as its menus do.
             Button::Undo => ("Отменить", if mac { "\u{2318}Z" } else { "Ctrl+Z" }),
             Button::Redo => (
@@ -133,6 +163,10 @@ impl Button {
             ),
             Button::Copy => ("Копировать", if mac { "\u{2318}C" } else { "Ctrl+C" }),
             Button::Save => ("Сохранить", if mac { "\u{2318}S" } else { "Ctrl+S" }),
+            Button::SaveCopy => (
+                "Сохранить копию и закрыть",
+                if mac { "⇧⌘S" } else { "Ctrl+Shift+S" },
+            ),
             Button::Close => ("Закрыть", "Esc"),
             Button::Color(_) | Button::Width(_) => return None,
         })
@@ -226,38 +260,72 @@ fn label(
 pub struct Toolbar {
     pub rect: Rect,
     scale: f32,
+    wrapped: bool,
+    pub(super) text: Option<TextStyle>,
+    pub(super) action: Option<Tool>,
+    pub(super) private: bool,
 }
 
 impl Toolbar {
     pub fn at(window: (u32, u32), scale: f32) -> Self {
-        let w = scaled(TOOLBAR_W, scale);
+        let wrapped = (window.0 as f32) < 900.0 * scale;
+        let width = if wrapped { WRAPPED_W } else { TOOLBAR_W };
+        let height = TOOLBAR_H + if wrapped { SECOND_ROW } else { 0.0 };
+        // A small work area or mixed DPI may leave fewer than 960 logical px.
+        // Scale the paint and the hit targets together, inside the client area.
+        let s = scale.min(window.0.max(1) as f32 / (width + 12.0));
+        let w = scaled(width, s);
         Self {
             rect: Rect::new(
                 (window.0 as i32 - w) / 2,
                 scaled(TOOLBAR_TOP, scale),
                 w,
-                scaled(TOOLBAR_H, scale),
+                scaled(height, s),
             ),
-            scale,
+            scale: s,
+            wrapped,
+            text: None,
+            action: None,
+            private: false,
+        }
+    }
+
+    fn controls(&self) -> impl Iterator<Item = (Button, f32)> {
+        let text = self.text.is_some();
+        BUTTONS.into_iter().filter(move |(b, _)| match b {
+            Button::Width(_) => !text && self.action.is_none(),
+            Button::Color(_) => self.action != Some(Tool::Crop),
+            Button::Smaller | Button::Size | Button::Larger | Button::Outline | Button::Shadow => {
+                text
+            }
+            _ => true,
+        })
+    }
+
+    fn position(&self, x: f32) -> (f32, f32) {
+        if self.wrapped && x > WRAPPED_W {
+            (x - SECOND_ROW_OFFSET, SECOND_ROW)
+        } else {
+            (x, 0.0)
         }
     }
 
     /// A control's rect relative to the toolbar's top-left corner.
     fn local(&self, b: Button, x: f32) -> Rect {
         let s = self.scale;
+        let (x, row) = self.position(x);
         Rect::new(
             scaled(x, s),
-            scaled(PAD, s),
+            scaled(PAD + row, s),
             scaled(b.width(), s),
             scaled(BUTTON, s),
         )
     }
 
     pub fn button_rect(&self, button: Button) -> Rect {
-        BUTTONS
-            .iter()
+        self.controls()
             .find(|(b, _)| *b == button)
-            .map(|&(b, x)| self.local(b, x).offset(self.rect.x, self.rect.y))
+            .map(|(b, x)| self.local(b, x).offset(self.rect.x, self.rect.y))
             .unwrap_or_default()
     }
 
@@ -269,10 +337,9 @@ impl Toolbar {
         }
         let (lx, ly) = (x - self.rect.x, y - self.rect.y);
         Some(
-            BUTTONS
-                .iter()
-                .find(|&&(b, bx)| self.local(b, bx).contains(lx, ly))
-                .map(|&(b, _)| b),
+            self.controls()
+                .find(|&(b, bx)| self.local(b, bx).contains(lx, ly))
+                .map(|(b, _)| b),
         )
     }
 }
@@ -305,8 +372,12 @@ pub fn toolbar_base(t: &Toolbar, palette: &Palette) -> Option<Sprite> {
     let (ox, oy) = (sprite.inner.x, sprite.inner.y);
     let line = stroke(1.0, s);
     for x in DIVIDERS {
+        if t.wrapped && x == WRAPPED_W {
+            continue;
+        }
+        let (x, row) = t.position(x);
         let h = scaled(DIVIDER_H, s);
-        let top = (t.rect.height - h) / 2;
+        let top = scaled(row + TOOLBAR_H / 2.0, s) - h / 2;
         draw::fill_round_rect(
             &mut sprite.pixmap,
             Area::new(
@@ -332,7 +403,7 @@ pub fn toolbar(t: &Toolbar, base: &Sprite, state: &ToolbarState, palette: &Palet
     let (ox, oy) = (sprite.inner.x, sprite.inner.y);
     let pixmap = &mut sprite.pixmap;
     let line = stroke(1.0, s);
-    for &(b, x) in &BUTTONS {
+    for (b, x) in t.controls() {
         let r = t.local(b, x).offset(ox, oy);
         let a = Area::new(r.x as f32, r.y as f32, r.width as f32, r.height as f32);
         let hover = state.hover == Some(b);
@@ -385,7 +456,11 @@ pub fn toolbar(t: &Toolbar, base: &Sprite, state: &ToolbarState, palette: &Palet
                 }
             }
             _ => {
-                let active = b == Button::Tool(state.tool);
+                let active = b == Button::Tool(state.tool)
+                    || t.text.is_some_and(|style| {
+                        (b == Button::Outline && style.outline)
+                            || (b == Button::Shadow && style.shadow)
+                    });
                 let disabled = (b == Button::Undo && !state.can_undo)
                     || (b == Button::Redo && !state.can_redo);
                 let fill = match (active, disabled) {
@@ -418,9 +493,126 @@ pub fn toolbar(t: &Toolbar, base: &Sprite, state: &ToolbarState, palette: &Palet
                         s,
                         color,
                     );
+                } else if b == Button::Tool(Tool::Redact) {
+                    for (dy, w, h) in [(-7., 16., 1.5), (-3., 20., 6.), (5.5, 16., 1.5)] {
+                        draw::fill_round_rect(
+                            pixmap,
+                            Area::new(cx - w * s / 2., cy + dy * s, w * s, h * s),
+                            s,
+                            color,
+                        );
+                    }
+                } else if b == Button::Tool(Tool::Crop) {
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(cx - 5. * s, cy - 9. * s);
+                    pb.line_to(cx - 5. * s, cy + 5. * s);
+                    pb.line_to(cx + 9. * s, cy + 5. * s);
+                    pb.move_to(cx - 9. * s, cy - 5. * s);
+                    pb.line_to(cx + 5. * s, cy - 5. * s);
+                    pb.line_to(cx + 5. * s, cy + 9. * s);
+                    if let Some(path) = pb.finish() {
+                        let stroke = Stroke {
+                            width: 2. * s,
+                            line_cap: LineCap::Round,
+                            ..Stroke::default()
+                        };
+                        pixmap.stroke_path(
+                            &path,
+                            &paint(color),
+                            &stroke,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                } else if b == Button::SaveCopy {
+                    // This is a separate action. The adjacent download icon
+                    // saves over the original, so keep its hit target distinct.
+                    draw::border_inside(
+                        pixmap,
+                        a,
+                        RADIUS_SM * s,
+                        line as f32,
+                        palette.border_default,
+                    );
+                    let left = cx - text::width(TYPE_LABEL, s, COPY_LABEL) / 2.0;
+                    label(
+                        pixmap,
+                        TYPE_LABEL,
+                        s,
+                        COPY_LABEL,
+                        left.round(),
+                        (a.y, a.h),
+                        palette.text_primary,
+                    );
+                } else {
+                    let size = t.text.unwrap_or_default().size.to_string();
+                    let (glyph, em) = match b {
+                        Button::Tool(Tool::Text) => ("T", 20.0),
+                        Button::Size => (size.as_str(), 13.0),
+                        Button::Smaller => ("−", 20.0),
+                        Button::Larger => ("+", 20.0),
+                        _ => ("A", 18.0),
+                    };
+                    let weight = text::Weight::SemiBold;
+                    let left = cx - text::advance(weight, em * s, glyph) / 2.0;
+                    let baseline = cy + text::cap_height(weight, em * s) / 2.0;
+                    if let Some(path) = text::outline(weight, em * s, glyph, left, baseline) {
+                        if b == Button::Outline {
+                            let stroke = Stroke {
+                                width: s,
+                                ..Stroke::default()
+                            };
+                            pixmap.stroke_path(
+                                &path,
+                                &paint(color),
+                                &stroke,
+                                Transform::identity(),
+                                None,
+                            );
+                        } else {
+                            if b == Button::Shadow {
+                                let shadow = Color { a: 100, ..color };
+                                pixmap.fill_path(
+                                    &path,
+                                    &paint(shadow),
+                                    FillRule::Winding,
+                                    Transform::from_translate(s * 2.0, s * 2.0),
+                                    None,
+                                );
+                            }
+                            pixmap.fill_path(
+                                &path,
+                                &paint(color),
+                                FillRule::Winding,
+                                Transform::identity(),
+                                None,
+                            );
+                        }
+                    }
                 }
             }
         }
+    }
+    let action = match t.action {
+        Some(Tool::Redact) => "Скрыть сплошным цветом",
+        Some(Tool::Crop) => "Обрезать",
+        _ => return sprite,
+    };
+    for (x, caption) in [(728., action), (500., "Выделите нужную область")] {
+        if x == 500. && t.action != Some(Tool::Crop) {
+            continue;
+        }
+        let (x, row) = t.position(x);
+        let left = ox as f32 + x * s - text::width(TYPE_CAPTION, s, caption) / 2.;
+        label(
+            pixmap,
+            TYPE_CAPTION,
+            s,
+            caption,
+            left.round(),
+            (oy as f32 + row * s, TOOLBAR_H * s),
+            palette.text_primary,
+        );
     }
     sprite
 }
@@ -435,11 +627,22 @@ pub fn tooltip(
     palette: &Palette,
 ) -> Option<(Sprite, Point)> {
     let (name, keys) = button.tooltip(os)?;
+    let name = match (t.private, button) {
+        (true, Button::Copy) => "Только в буфер и закрыть",
+        (true, Button::Save) => "Только в файл и закрыть",
+        (true, Button::Close) => "Закрыть без сохранения",
+        _ => name,
+    };
     let s = t.scale;
     let pad = scaled(TIP_PAD, s) as f32;
     let name_w = text::width(TYPE_CAPTION, s, name).ceil();
     let keys_w = text::width(TYPE_CAPTION, s, keys).ceil();
-    let w = (2.0 * pad + name_w + scaled(TIP_GAP, s) as f32 + keys_w) as i32;
+    let gap = if keys.is_empty() {
+        0.0
+    } else {
+        scaled(TIP_GAP, s) as f32
+    };
+    let w = (2.0 * pad + name_w + gap + keys_w) as i32;
     let h = scaled(TIP_H, s);
     let mut sprite = panel(
         w,
@@ -521,6 +724,43 @@ pub fn zoom_label(
         palette.text_secondary,
     );
     Some(sprite)
+}
+
+/// Keep the explanation between the two controls or on its own row if
+/// the image area is too narrow. The hint never receives pointer input.
+pub(super) fn enter_hint(
+    window: (u32, u32),
+    scale: f32,
+    message: &str,
+    palette: &Palette,
+) -> Option<(Sprite, Point)> {
+    let natural = text::width(TYPE_LABEL, 1.0, message) + 2.0 * (LABEL_PAD + LABEL_INSET);
+    let s = scale.min(window.0 as f32 / natural);
+    let pad = scaled(LABEL_PAD, s);
+    let w = text::width(TYPE_LABEL, s, message).ceil() as i32 + 2 * pad;
+    let h = scaled(LABEL_H, s);
+    let drag = drag_out_rect(window, scale);
+    let zoom = zoom_label_rect(window, scale, 800);
+    let gap = scaled(8.0, scale);
+    let left = drag.right() + gap;
+    let right = zoom.x - gap - w;
+    let x = (window.0 as i32 - w) / 2;
+    let at = if left <= right {
+        Point::new(x.clamp(left, right), drag.y)
+    } else {
+        Point::new(x, drag.y - gap - h)
+    };
+    let mut sprite = panel(w, h, RADIUS_SM, SHADOW_SM, palette.surface_base, palette, s)?;
+    label(
+        &mut sprite.pixmap,
+        TYPE_LABEL,
+        s,
+        message,
+        (sprite.inner.x + pad) as f32,
+        (sprite.inner.y as f32, h as f32),
+        palette.text_secondary,
+    );
+    Some((sprite, at))
 }
 
 const DRAG_TEXT: &str = "Перетащить";
@@ -651,29 +891,43 @@ mod tests {
 
     #[test]
     fn toolbar_layout_matches_the_design() {
-        let t = Toolbar::at((960, 600), 1.0);
-        assert_eq!(t.rect, Rect::new(36, 12, 888, 44));
+        let t = Toolbar::at((1168, 600), 1.0);
+        assert_eq!(t.rect, Rect::new(6, 12, 1156, 44));
         assert_eq!(
             t.button_rect(Button::Tool(Tool::Select)),
-            Rect::new(42, 18, 32, 32)
+            Rect::new(12, 18, 32, 32)
         );
         assert_eq!(
             t.button_rect(Button::Color(7)),
-            Rect::new(36 + 503, 18, 28, 32)
+            Rect::new(6 + 599, 18, 28, 32)
         );
-        assert_eq!(t.button_rect(Button::Close).right(), 36 + 882);
-        assert_eq!(t.hit(36 + 850 + 5, 30), Some(Some(Button::Close)));
+        assert_eq!(t.button_rect(Button::Close).right(), 6 + 1150);
+        assert_eq!(t.hit(6 + 982 + 5, 30), Some(Some(Button::SaveCopy)));
+        assert_eq!(t.hit(6 + 1118 + 5, 30), Some(Some(Button::Close)));
         // Between buttons: the toolbar, no control.
-        assert_eq!(t.hit(36 + 39, 30), Some(None));
-        assert_eq!(t.hit(10, 30), None);
-        // Each group ends 12 before its divider.
-        for (end, divider) in [
-            (254.0, 266.0),
-            (531.0, 543.0),
-            (660.0, 672.0),
-            (753.0, 765.0),
-        ] {
-            assert_eq!(end + 12.0, divider);
+        assert_eq!(t.hit(6 + 39, 30), Some(None));
+        assert_eq!(t.hit(0, 30), None);
+    }
+
+    #[test]
+    fn every_control_is_reachable_on_narrow_and_mixed_dpi_displays() {
+        for width in [480, 580, 750, 960, 1024, 1280, 1920] {
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                for text in [None, Some(TextStyle::default())] {
+                    let mut t = Toolbar::at((width, 720), scale);
+                    t.text = text;
+                    assert!(t.rect.x >= 0 && t.rect.right() <= width as i32);
+                    let mut shown: Vec<Rect> = vec![];
+                    for (b, _) in t.controls() {
+                        let r = t.button_rect(b);
+                        assert_eq!(t.rect.intersect(&r), Some(r), "{b:?}");
+                        assert_eq!(t.hit(r.x + r.width / 2, r.y + r.height / 2), Some(Some(b)));
+                        assert!(!shown.iter().any(|other| other.intersect(&r).is_some()));
+                        shown.push(r);
+                    }
+                    assert_eq!(shown.len(), if text.is_some() { 29 } else { 27 });
+                }
+            }
         }
     }
 
@@ -688,6 +942,11 @@ mod tests {
             ["Ctrl+Z", "Ctrl+Shift+Z", "Ctrl+C", "Ctrl+S"]
         );
         assert_eq!(keys(Os::MacOs), ["⌘Z", "⇧⌘Z", "⌘C", "⌘S"]);
+        assert_eq!(
+            Button::SaveCopy.tooltip(Os::Windows).unwrap().1,
+            "Ctrl+Shift+S"
+        );
+        assert_eq!(Button::SaveCopy.tooltip(Os::MacOs).unwrap().1, "⇧⌘S");
         // The same signs and order as the hotkey caps.
         let redo = Hotkey::parse("Cmd+Shift+Z").unwrap().display(Os::MacOs);
         assert_eq!(Button::Redo.tooltip(Os::MacOs).unwrap().1, redo);

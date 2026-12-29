@@ -211,7 +211,7 @@ impl Hotkey {
             && self.meta
             && !self.ctrl
             && !self.alt
-            && matches!(self.key, Key::Char('3' | '4' | '5'))
+            && matches!(self.key, Key::Char('3'..='5'))
     }
 }
 

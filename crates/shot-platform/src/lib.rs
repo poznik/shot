@@ -8,6 +8,8 @@
 
 #[cfg(target_os = "macos")]
 pub mod mac;
+#[cfg(any(windows, target_os = "macos"))]
+mod ocr;
 #[cfg(windows)]
 pub mod win;
 

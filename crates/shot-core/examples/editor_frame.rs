@@ -232,7 +232,7 @@ fn run(name: &str, window: (u32, u32), scale: f32) {
     );
 
     // Hover along the toolbar: buttons light up one after another.
-    let left = (w as f32 - 888.0 * scale) / 2.0;
+    let left = shot_core::editor::chrome::Toolbar::at(window, scale).rect.x as f32;
     let toolbar = (0..120).map(|i| mv(left + (i % 60) as f32 * 14.0 * scale, 34.0 * scale));
     let (t, px) = timed(&mut e, toolbar, now);
     report("hover the toolbar, per move", t, Some(px));

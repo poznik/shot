@@ -10,6 +10,7 @@ mod editor;
 mod form;
 mod hotkey;
 mod monitors;
+mod ocr;
 mod overlay;
 mod preview;
 mod registry;
@@ -18,14 +19,16 @@ mod tray;
 mod wait;
 mod window_list;
 
+pub use crate::ocr::RecognitionError;
 pub use autostart::{autostart, set_autostart};
 pub use capture::{Bitmap, capture_rects};
 pub use clipboard::Clipboard;
 pub use dialog::pick_folder;
-pub use editor::{EditorHandler, EditorRef, EditorWindow, WindowEvent};
+pub use editor::{EditorHandler, EditorRef, EditorWindow, WindowEvent, translate_editor_key};
 pub use form::{FormEvent, FormHandler, FormRef, FormWindow};
 pub use hotkey::{key_of, register_hotkey, unregister_hotkey, vk_of};
 pub use monitors::{Monitor, cursor_pos, monitors};
+pub use ocr::recognize;
 pub use overlay::{OverlayWindows, wait_for_compose};
 pub use preview::{Notifier, PreviewEvent, PreviewWindows, Sprite};
 pub use system::{
