@@ -7,13 +7,19 @@ Shot captures a window, an area or the entire screen on Windows and macOS. Press
 Click the preview to add annotations. Shot runs locally, with no account or telemetry.
 The interface is in Russian.
 
-**Download Shot 2.4.0** · [Windows x64](https://github.com/poznik/shot/releases/download/v2.4.0/Shot-2.4.0-windows-x64-setup.exe) · [macOS for Apple silicon and Intel](https://github.com/poznik/shot/releases/download/v2.4.0/Shot-2.4.0-macos.dmg) · [Install and update](#install)
+**Download Shot 2.4.1** · [Windows x64](https://github.com/poznik/shot/releases/download/v2.4.1/Shot-2.4.1-windows-x64-setup.exe) · [macOS for Apple silicon and Intel](https://github.com/poznik/shot/releases/download/v2.4.1/Shot-2.4.1-macos.dmg) · [Install and update](#install)
 
 https://github.com/user-attachments/assets/39601a47-2756-40da-a265-687b62e4b51f
 
 <p align="center"><sub>A 23-second film about Shot. Turn the sound on.</sub></p>
 
-## New in 2.4
+## New in 2.4.1
+
+On Windows, Shot now picks up changes to `settings.toml` even when your text editor
+replaces the file and creates a backup. For example, a new hotkey takes effect
+after a single save, without restarting Shot.
+
+### Features introduced in 2.4
 
 | Task | How to do it |
 |---|---|
@@ -23,16 +29,16 @@ https://github.com/user-attachments/assets/39601a47-2756-40da-a265-687b62e4b51f
 | Copy text from the screen | Choose **Распознать текст…** (Recognize text), select an area, review the result and copy it |
 | Keep a reference in view | Hover over a ready preview and click **Закрепить** (Pin). You can reopen the last result from the Shot menu |
 
-[Release notes](https://github.com/poznik/shot/releases/tag/v2.4.0) · [Menu commands](#shot-menu-commands) · [Editor shortcuts](#regular-editor)
+[2.4.1 release notes](https://github.com/poznik/shot/releases/tag/v2.4.1) · [Menu commands](#shot-menu-commands) · [Editor shortcuts](#regular-editor)
 
 ## Install
 
 | System | File |
 |---|---|
-| Windows 10 22H2 or Windows 11, x64 | [Shot-2.4.0-windows-x64-setup.exe](https://github.com/poznik/shot/releases/download/v2.4.0/Shot-2.4.0-windows-x64-setup.exe) |
-| macOS 14 or later, Apple silicon and Intel | [Shot-2.4.0-macos.dmg](https://github.com/poznik/shot/releases/download/v2.4.0/Shot-2.4.0-macos.dmg) |
+| Windows 10 22H2 or Windows 11, x64 | [Shot-2.4.1-windows-x64-setup.exe](https://github.com/poznik/shot/releases/download/v2.4.1/Shot-2.4.1-windows-x64-setup.exe) |
+| macOS 14 or later, Apple silicon and Intel | [Shot-2.4.1-macos.dmg](https://github.com/poznik/shot/releases/download/v2.4.1/Shot-2.4.1-macos.dmg) |
 
-[SHA256SUMS.txt](https://github.com/poznik/shot/releases/download/v2.4.0/SHA256SUMS.txt)
+[SHA256SUMS.txt](https://github.com/poznik/shot/releases/download/v2.4.1/SHA256SUMS.txt)
 lists the checksums for both downloads. The Windows installer is unsigned.
 The Mac app uses Shot’s own self-signed certificate without an Apple Developer ID.
 Your system may show a warning the first time you open it.
@@ -215,7 +221,7 @@ those older than 24 hours.
 Open **Настройки…** (Settings) from the tray or menu bar icon to change the hotkey, where shots go
 (clipboard, file or both), the folder, the preview and its corner (bottom left or bottom right),
 start at login and the theme. Starting Shot again while it runs opens the same window. The
-settings are a plain file: `%APPDATA%\Shot\settings.toml` on Windows,
+settings file is `%APPDATA%\Shot\settings.toml` on Windows,
 `~/Library/Application Support/Shot/settings.toml` on macOS.
 
 If a settings edit is invalid, Shot keeps the last valid settings. While the file is invalid,

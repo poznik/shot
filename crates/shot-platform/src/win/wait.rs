@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::Path;
+use std::time::Instant;
 
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
@@ -49,6 +50,8 @@ pub struct FolderWatch(HANDLE);
 
 impl FolderWatch {
     pub fn new(dir: &Path) -> windows::core::Result<Self> {
+        // On first launch the watch is armed before the initial settings read.
+        std::fs::create_dir_all(dir)?;
         let handle = unsafe {
             FindFirstChangeNotificationW(
                 &HSTRING::from(dir),
@@ -71,13 +74,29 @@ pub enum Wake {
     Message,
     /// The folder changed; the watch is armed again.
     Folder,
+    /// A one-shot deadline requested by the caller has elapsed.
+    Deadline,
     /// `WM_QUIT`.
     Quit,
 }
 
 /// Takes the next queued message, or waits for one or for the folder to change.
-pub fn next_event(msg: &mut MSG, folder: Option<&FolderWatch>) -> Wake {
+pub fn next_event(msg: &mut MSG, folder: Option<&FolderWatch>, deadline: Option<Instant>) -> Wake {
     loop {
+        // Keep the original deadline even with a busy message queue. Without a
+        // pending edit there is no clock read or timeout in the idle loop.
+        let timeout = match deadline {
+            None => u32::MAX,
+            Some(end) => {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Wake::Deadline;
+                }
+                left.as_nanos()
+                    .div_ceil(1_000_000)
+                    .min(u128::from(u32::MAX - 1)) as u32
+            }
+        };
         // PeekMessage itself may dispatch sent messages and enter a nested loop.
         if deferred(msg)
             || unsafe { PeekMessageW(msg, None, 0, 0, PM_REMOVE) }.as_bool()
@@ -93,7 +112,7 @@ pub fn next_event(msg: &mut MSG, folder: Option<&FolderWatch>) -> Wake {
         let woke = unsafe {
             MsgWaitForMultipleObjectsEx(
                 Some(handles.as_slice()),
-                u32::MAX,
+                timeout,
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
             )

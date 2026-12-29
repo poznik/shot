@@ -7,13 +7,19 @@ Shot снимает окно, область или весь экран на Win
 Для разметки щёлкните по превью. Shot работает локально, без аккаунта и телеметрии.
 Интерфейс на русском языке.
 
-**Скачать Shot 2.4.0** · [Windows x64](https://github.com/poznik/shot/releases/download/v2.4.0/Shot-2.4.0-windows-x64-setup.exe) · [macOS для Apple silicon и Intel](https://github.com/poznik/shot/releases/download/v2.4.0/Shot-2.4.0-macos.dmg) · [Установка и обновление](#установка)
+**Скачать Shot 2.4.1** · [Windows x64](https://github.com/poznik/shot/releases/download/v2.4.1/Shot-2.4.1-windows-x64-setup.exe) · [macOS для Apple silicon и Intel](https://github.com/poznik/shot/releases/download/v2.4.1/Shot-2.4.1-macos.dmg) · [Установка и обновление](#установка)
 
 https://github.com/user-attachments/assets/39601a47-2756-40da-a265-687b62e4b51f
 
 <p align="center"><sub>Ролик о Shot на 23 секунды, подписи на английском. Включите звук.</sub></p>
 
-## Что нового в 2.4
+## Что нового в 2.4.1
+
+На Windows Shot теперь подхватывает изменения в `settings.toml`, даже если текстовый
+редактор при сохранении заменяет файл и создаёт резервную копию. Например, новая
+горячая клавиша начинает работать после одного сохранения, без перезапуска Shot.
+
+### Возможности версии 2.4
 
 | Задача | Как сделать |
 |---|---|
@@ -23,16 +29,16 @@ https://github.com/user-attachments/assets/39601a47-2756-40da-a265-687b62e4b51f
 | Скопировать текст с экрана | Выберите **Распознать текст…**, выделите фрагмент, сверьте текст с оригиналом и скопируйте |
 | Держать образец перед глазами | Наведите курсор на готовое превью и нажмите **Закрепить**. Последний результат можно снова открыть из меню Shot |
 
-[Все изменения выпуска](https://github.com/poznik/shot/releases/tag/v2.4.0) · [Команды меню](#команды-в-меню-shot) · [Горячие клавиши редактора](#обычный-редактор)
+[Описание 2.4.1](https://github.com/poznik/shot/releases/tag/v2.4.1) · [Команды меню](#команды-в-меню-shot) · [Горячие клавиши редактора](#обычный-редактор)
 
 ## Установка
 
 | Система | Файл |
 |---|---|
-| Windows 10 22H2 или Windows 11, x64 | [Shot-2.4.0-windows-x64-setup.exe](https://github.com/poznik/shot/releases/download/v2.4.0/Shot-2.4.0-windows-x64-setup.exe) |
-| macOS 14 или новее, Apple silicon и Intel | [Shot-2.4.0-macos.dmg](https://github.com/poznik/shot/releases/download/v2.4.0/Shot-2.4.0-macos.dmg) |
+| Windows 10 22H2 или Windows 11, x64 | [Shot-2.4.1-windows-x64-setup.exe](https://github.com/poznik/shot/releases/download/v2.4.1/Shot-2.4.1-windows-x64-setup.exe) |
+| macOS 14 или новее, Apple silicon и Intel | [Shot-2.4.1-macos.dmg](https://github.com/poznik/shot/releases/download/v2.4.1/Shot-2.4.1-macos.dmg) |
 
-Контрольные суммы обоих файлов есть в [SHA256SUMS.txt](https://github.com/poznik/shot/releases/download/v2.4.0/SHA256SUMS.txt).
+Контрольные суммы обоих файлов есть в [SHA256SUMS.txt](https://github.com/poznik/shot/releases/download/v2.4.1/SHA256SUMS.txt).
 Установщик Windows без цифровой подписи. На Mac приложение подписано собственным
 сертификатом Shot без Apple Developer ID. При первом запуске система может предупредить об этом.
 
@@ -213,7 +219,7 @@ https://github.com/user-attachments/assets/39601a47-2756-40da-a265-687b62e4b51f
 Откройте **Настройки…** из значка в трее или в строке меню, чтобы поменять горячую клавишу, куда
 идут снимки (буфер обмена, файл или оба), папку, превью и его угол (левый или правый нижний),
 автозапуск и тему. Если запустить Shot ещё раз, пока он работает, откроется это же окно.
-Настройки — обычный файл: `%APPDATA%\Shot\settings.toml` на Windows,
+Настройки хранятся в файле `%APPDATA%\Shot\settings.toml` на Windows,
 `~/Library/Application Support/Shot/settings.toml` на macOS.
 
 Если файл настроек повреждён, работающий Shot сохраняет последние корректные настройки.

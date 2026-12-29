@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "shot"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "shot-core",
  "shot-platform",
@@ -501,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "shot-core"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "png",
  "tiny-skia",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "shot-platform"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "block2",
  "libc",

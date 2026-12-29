@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.4.1
+
+[Windows x64 · EXE](https://github.com/poznik/shot/releases/download/v2.4.1/Shot-2.4.1-windows-x64-setup.exe) · [macOS · Apple silicon + Intel · DMG](https://github.com/poznik/shot/releases/download/v2.4.1/Shot-2.4.1-macos.dmg) · [SHA-256](https://github.com/poznik/shot/releases/download/v2.4.1/SHA256SUMS.txt)
+
+### Что исправили
+
+**Windows 10 и 11.** Если редактор заменял `settings.toml` с созданием резервной копии, Shot иногда пропускал изменения. Теперь достаточно сохранить файл один раз. Shot дожидается окончания записи и применяет настройки без перезапуска. Если в файле ошибка, прежняя горячая клавиша продолжает работать.
+
+**Обновление с 2.4.0.** Сохраните нужные снимки и правки, затем завершите Shot через меню значка. На Windows запустите установщик поверх текущей версии. На Mac замените Shot в «Программах» приложением из DMG. Снова откройте Shot. Переносить настройки вручную не нужно. [Инструкция по установке](https://github.com/poznik/shot/blob/v2.4.1/README.md#установка)
+
+### What’s fixed
+
+**Windows 10 and 11.** Shot sometimes missed changes when an editor replaced `settings.toml` and created a backup. Now you only need to save once. Shot waits for the write to finish and applies the changes without a restart. If the file contains an error, your previous hotkey keeps working.
+
+**Updating from 2.4.0.** Save any shots and edits you want to keep, then quit Shot from its menu. On Windows, run the installer over your existing version. On Mac, replace Shot in Applications with the app from the DMG. Reopen Shot. Your settings carry over automatically. [Installation guide](https://github.com/poznik/shot/blob/v2.4.1/README.en.md#install)
+
 ## 2.4.0
 
 [Windows x64 · EXE](https://github.com/poznik/shot/releases/download/v2.4.0/Shot-2.4.0-windows-x64-setup.exe) · [macOS · Apple silicon + Intel · DMG](https://github.com/poznik/shot/releases/download/v2.4.0/Shot-2.4.0-macos.dmg) · [SHA-256](https://github.com/poznik/shot/releases/download/v2.4.0/SHA256SUMS.txt)

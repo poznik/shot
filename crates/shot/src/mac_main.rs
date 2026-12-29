@@ -15,7 +15,7 @@ pub fn run() {
         app.serve_windows(session.is_some());
         match sys::next_event() {
             Event::Quit => break,
-            Event::Folder => app.reload_settings(),
+            Event::Folder => app.reload_settings(|| false),
             Event::Theme => app.refresh_theme(),
             Event::DisplaysChanged => app.previews.refresh_displays(),
             Event::Activated => {

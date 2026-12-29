@@ -11,7 +11,7 @@ const INVALID: &str = "Проверьте settings.toml. Изменения де
 const UNSAVED: &str = "Ошибка записи. Проверьте доступ к settings.toml";
 
 pub struct Config {
-    pub path: PathBuf,
+    path: PathBuf,
     text: Option<String>,
     pub issue: Option<&'static str>,
 }
@@ -43,8 +43,24 @@ impl Config {
         self.issue == Some(INVALID)
     }
 
-    pub fn reload(&mut self) -> Option<Settings> {
-        self.accept(std::fs::read_to_string(&self.path))
+    /// A writer may have renamed or truncated the file without releasing it
+    /// yet. Keep the last accepted state while the event loop can retry.
+    pub fn reload(&mut self, retry: impl FnOnce() -> bool) -> Option<Settings> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+            // A writer may allow readers to see a valid TOML prefix. Wait
+            // for it to close instead of applying defaults for missing keys.
+            options.share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0);
+        }
+        let read = options.open(&self.path).and_then(io::read_to_string);
+        if read.as_ref().map_or(true, |s| s.trim().is_empty()) && retry() {
+            return None;
+        }
+        self.accept(read)
     }
 
     fn accept(&mut self, read: io::Result<String>) -> Option<Settings> {
@@ -114,14 +130,14 @@ mod tests {
             fs::write(&path, bad).unwrap();
             file.save(&settings);
             assert!(file.issue.is_some());
-            assert!(file.reload().is_none());
+            assert!(file.reload(|| false).is_none());
             assert_eq!(fs::read_to_string(&path).unwrap(), bad);
             let (mut cold, fallback) = Config::start(path.clone());
             assert_eq!(fallback.destination, Destination::Clipboard);
             cold.save(&fallback);
             assert_eq!(fs::read_to_string(&path).unwrap(), bad);
             fs::write(&path, &original).unwrap();
-            assert_eq!(file.reload(), Some(settings.clone()));
+            assert_eq!(file.reload(|| false), Some(settings.clone()));
             assert!(file.issue.is_none());
         }
         fs::remove_file(&path).unwrap();

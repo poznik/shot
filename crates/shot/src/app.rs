@@ -144,6 +144,11 @@ impl App {
         let settings_path = sys::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("settings.toml");
+        // Subscribe first so an edit during startup cannot slip between
+        // reading settings.toml and entering the event loop.
+        let watch = settings_path
+            .parent()
+            .and_then(|dir| FolderWatch::new(dir).ok());
         let (config, settings) = Config::start(settings_path);
 
         let clipboard = Clipboard::new().map_err(|e| log!("clipboard: {e}")).ok()?;
@@ -195,12 +200,6 @@ impl App {
             ms(sys::since_process_start()),
             env!("CARGO_PKG_VERSION")
         );
-        let watch = app
-            .config
-            .path
-            .parent()
-            .and_then(|dir| FolderWatch::new(dir).ok());
-
         if app.config.issue.is_some() {
             app.notice(if app.config.text_unavailable() {
                 "Проверьте settings.toml. Только буфер"
@@ -809,9 +808,9 @@ impl App {
     }
 
     /// Reads `settings.toml` after it changed on disk, and applies it.
-    pub fn reload_settings(&mut self) {
+    pub fn reload_settings(&mut self, retry: impl FnOnce() -> bool) {
         let issue = self.config.issue;
-        let Some(settings) = self.config.reload() else {
+        let Some(settings) = self.config.reload(retry) else {
             if self.config.issue != issue {
                 self.show_values();
             }
